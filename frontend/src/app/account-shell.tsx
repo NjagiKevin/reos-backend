@@ -36,6 +36,8 @@ export default function AccountShell({
   children: ReactNode;
   hasSession: boolean;
 }) {
+  const [joining, setJoining] = useState(false);
+  const [visible, setVisible] = useState(false);
   const [otp, setOtp] = useState<{ challenge: string; email: string; delivery: string } | null>(
     null,
   );
@@ -88,6 +90,7 @@ export default function AccountShell({
   }, []);
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+    setVisible(false);
     setBusy(true);
     setError('');
     try {
@@ -107,6 +110,7 @@ export default function AccountShell({
         return;
       }
       setOtp(null);
+      localStorage.removeItem('reos-organization');
       localStorage.setItem('reos-session-change', String(Date.now()));
       await load();
     } catch (e) {
@@ -126,6 +130,7 @@ export default function AccountShell({
       setSignup(false);
       setError('');
       setOtp(null);
+      setVisible(false);
       setShowLogin(false);
       localStorage.removeItem('reos-organization');
       localStorage.setItem('reos-session-change', String(Date.now()));
@@ -192,7 +197,7 @@ export default function AccountShell({
           <h2>{signup ? 'Start your portfolio.' : 'Your portfolio awaits.'}</h2>
           <p>
             {signup
-              ? 'Your first organization is created with your account. Add teammates and more organizations whenever you’re ready.'
+              ? 'Join your company with an invitation code or create a separate management company.'
               : 'One sign-in for your buildings, teams and finances.'}
           </p>
           <Architecture />
@@ -202,6 +207,7 @@ export default function AccountShell({
             className="text-button back-home"
             onClick={() => {
               setOtp(null);
+              setVisible(false);
               setShowLogin(false);
               setSignup(false);
               setError('');
@@ -215,7 +221,7 @@ export default function AccountShell({
             {otp
               ? 'Enter the six-digit code sent to ' + otp.email + '. It expires in 10 minutes.'
               : signup
-                ? 'Name your first organization below.'
+                ? 'Choose how to join Lanai.'
                 : 'Sign in to your organization’s workspace.'}
           </p>
           <form onSubmit={submit}>
@@ -227,15 +233,37 @@ export default function AccountShell({
                     <input name="name" required maxLength={100} autoComplete="name" />
                   </label>
                   <label className="field">
-                    Organization name
-                    <input
-                      name="organization"
-                      required
-                      maxLength={100}
-                      placeholder="Organization name"
-                    />
+                    Account setup
+                    <select
+                      aria-label="Account setup"
+                      value={joining ? 'join' : 'new'}
+                      onChange={(e) => setJoining(e.target.value === 'join')}
+                    >
+                      <option value="new">Create a new company</option>
+                      <option value="join">Join by invitation</option>
+                    </select>
                   </label>
-                  <small className="signup-note">You’ll be the owner of this organization.</small>
+                  {joining ? (
+                    <label className="field">
+                      Invitation code
+                      <input name="invite" required autoComplete="off" />
+                    </label>
+                  ) : (
+                    <>
+                      <label className="field">
+                        Organization name
+                        <input
+                          name="organization"
+                          required
+                          maxLength={100}
+                          placeholder="Organization name"
+                        />
+                      </label>
+                      <small className="signup-note">
+                        You’ll be the owner of this organization.
+                      </small>
+                    </>
+                  )}
                 </>
               )}
               <label className="field">
@@ -245,15 +273,24 @@ export default function AccountShell({
               <label className="field">
                 Password
                 <input
+                  aria-label="Password"
                   name="password"
                   required
-                  type="password"
+                  type={visible ? 'text' : 'password'}
                   minLength={12}
                   maxLength={128}
                   autoComplete={signup ? 'new-password' : 'current-password'}
                 />
                 <small>At least 12 characters</small>
               </label>
+              <button
+                type="button"
+                className="text-button"
+                aria-pressed={visible}
+                onClick={() => setVisible(!visible)}
+              >
+                {visible ? 'Hide password' : 'Show password'}
+              </button>
             </div>
             {otp && (
               <>
@@ -294,11 +331,12 @@ export default function AccountShell({
             className="text-button"
             onClick={() => {
               setOtp(null);
+              setVisible(false);
               setSignup(!signup);
               setError('');
             }}
           >
-            {signup ? 'Already have an account? Sign in' : 'Create an account & organization'}
+            {signup ? 'Already have an account? Sign in' : 'Create account or join a company'}
           </button>
           <p className="auth-note">
             Your organization’s records are accessible only to its members.
@@ -347,14 +385,20 @@ export default function AccountShell({
     </Context.Provider>
   );
 }
-export function OrganizationSettings() {
+export function OrganizationSettings({
+  properties,
+}: {
+  properties: { id: string; name?: string | number }[];
+}) {
+  const [role, setRole] = useState('viewer');
+  const [result, setResult] = useState('');
   const account = useAccount();
   const [members, setMembers] = useState<
-      { id: string; name: string; email: string; role: string }[]
+      { id: string; name: string; email: string; role: string; property?: string }[]
     >([]),
     [error, setError] = useState(''),
     [busy, setBusy] = useState(false);
-  const admin = ['owner', 'admin'].includes(account.organization.role);
+  const admin = account.organization.role === 'owner';
   async function load() {
     if (!admin) return;
     const r = await fetch('/api/auth', {
@@ -385,7 +429,17 @@ export function OrganizationSettings() {
       });
       const d = await r.json();
       if (!r.ok) throw Error(d.error);
+      setResult(
+        d.inviteCode
+          ? (d.sent ? 'Invitation sent. ' : 'Share this invitation privately. ') +
+              'One-time code (7 days) ' +
+              d.inviteCode
+          : action === 'remove'
+            ? 'Access removed'
+            : 'Membership updated',
+      );
       form.reset();
+      setRole('viewer');
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to save');
@@ -405,7 +459,7 @@ export function OrganizationSettings() {
       <p>
         {account.organization.name} · Your role: {account.organization.role}
       </p>
-      {admin && (
+      {account.organization.role === 'owner' && (
         <>
           <table>
             <thead>
@@ -421,7 +475,9 @@ export function OrganizationSettings() {
                 <tr key={m.id}>
                   <td>{m.name}</td>
                   <td>{m.email}</td>
-                  <td>{m.role}</td>
+                  <td>
+                    {m.role} {m.property && properties.find((p) => p.id === m.property)?.name}
+                  </td>
                   <td>
                     {m.role !== 'owner' &&
                       (account.organization.role === 'owner' || m.role !== 'admin') && (
@@ -447,10 +503,10 @@ export function OrganizationSettings() {
               ))}
             </tbody>
           </table>
-          <h3>Add a member or update their role</h3>
+          <h3>Invite a teammate or update their role</h3>
           <p>
-            The person must create an account first. Their other organization’s records remain
-            separate.
+            Existing users gain access directly. New users join with a private code and the invited
+            email address.
           </p>
           <form onSubmit={(e) => submit(e, 'member')}>
             <label className="field">
@@ -459,16 +515,42 @@ export function OrganizationSettings() {
             </label>
             <label className="field">
               Role
-              <select name="role">
+              <select name="role" value={role} onChange={(e) => setRole(e.target.value)}>
+                <option value="accountant">Accountant / collections and expenses</option>
+                <option value="caretaker">Caretaker / receipts and maintenance</option>
+                <option value="landlord">Landlord / one property, read only</option>
                 <option value="viewer">Viewer — read only</option>
                 <option value="editor">Editor — manage operational records</option>
                 {account.organization.role === 'owner' && (
-                  <option value="admin">Administrator — manage fees and members</option>
+                  <option value="admin">Administrator — operations and fees</option>
                 )}
               </select>
             </label>
+            {role === 'landlord' && (
+              <label className="field">
+                Assigned property
+                <select name="property" required defaultValue="">
+                  <option disabled value="">
+                    Choose property
+                  </option>
+                  {properties.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label>
+              <input type="checkbox" name="sendInvite" value="yes" /> Email invitation to new users
+            </label>
+            {result && (
+              <p role="status" style={{ overflowWrap: 'anywhere' }}>
+                {result}
+              </p>
+            )}
             <button disabled={busy} className="button dark">
-              Save member
+              Save member or invite
             </button>
           </form>
         </>

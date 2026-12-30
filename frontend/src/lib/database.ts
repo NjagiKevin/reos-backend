@@ -1,3 +1,12 @@
+import {
+  collect,
+  collectionSchema,
+  finance,
+  paymentSchema,
+  proof,
+  statusSchema,
+} from './collections';
+import { expenseTypes } from './expense-options';
 import { mailSchema, enqueue, deliver, runMail } from './tenant-mail';
 import { connectStorage, sharedStorage } from './storage';
 import type { Client, Transaction } from '@libsql/client';
@@ -39,6 +48,8 @@ const schema = (
 ) => `CREATE TABLE IF NOT EXISTS ${ns}properties(id TEXT PRIMARY KEY,name TEXT NOT NULL,address TEXT NOT NULL,currency TEXT NOT NULL DEFAULT 'USD',fee INTEGER NOT NULL DEFAULT 1500);
 CREATE TABLE IF NOT EXISTS ${ns}units(id TEXT PRIMARY KEY,property_id TEXT NOT NULL REFERENCES ${ns}properties(id),name TEXT NOT NULL,type TEXT NOT NULL,rent INTEGER NOT NULL,status TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ${ns}tenants(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL,phone TEXT NOT NULL,unit_id TEXT UNIQUE REFERENCES ${ns}units(id),start TEXT NOT NULL,end TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}leases(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL REFERENCES ${ns}tenants(id),terms TEXT NOT NULL,details TEXT NOT NULL,prepared_by TEXT NOT NULL,created TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS ${ns}signed_leases(id TEXT PRIMARY KEY,lease_id TEXT NOT NULL REFERENCES ${ns}leases(id),file TEXT NOT NULL,uploaded_by TEXT NOT NULL,created TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS ${ns}invoices(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL REFERENCES ${ns}tenants(id),amount INTEGER NOT NULL,due TEXT NOT NULL,description TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ${ns}payments(id TEXT PRIMARY KEY,invoice_id TEXT NOT NULL REFERENCES ${ns}invoices(id),amount INTEGER NOT NULL,method TEXT NOT NULL,date TEXT NOT NULL,reference TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ${ns}expenses(id TEXT PRIMARY KEY,property_id TEXT NOT NULL REFERENCES ${ns}properties(id),category TEXT NOT NULL,description TEXT NOT NULL,amount INTEGER NOT NULL,date TEXT NOT NULL);
@@ -55,11 +66,14 @@ CREATE TABLE IF NOT EXISTS ${ns}suppliers(
  id TEXT PRIMARY KEY,property_id TEXT NOT NULL REFERENCES ${ns}properties(id),name TEXT NOT NULL COLLATE NOCASE,category TEXT NOT NULL,phone TEXT NOT NULL,email TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,UNIQUE(property_id,name));
 CREATE TABLE IF NOT EXISTS ${ns}voucher_suppliers(id TEXT PRIMARY KEY REFERENCES ${ns}vouchers(id),supplier_id TEXT NOT NULL REFERENCES ${ns}suppliers(id));
 CREATE TABLE IF NOT EXISTS ${ns}reviews(id TEXT PRIMARY KEY REFERENCES ${ns}vouchers(id),decision TEXT NOT NULL CHECK(decision IN ('Approved','Rejected')),reviewer TEXT NOT NULL,reviewer_id TEXT NOT NULL,reviewed_at TEXT NOT NULL,note TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}voucher_signatures(id TEXT PRIMARY KEY REFERENCES ${ns}reviews(id),signer_id TEXT NOT NULL,signer TEXT NOT NULL,signed_at TEXT NOT NULL,ink TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}expense_types(id TEXT PRIMARY KEY,expense_type TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ${ns}billing(id TEXT PRIMARY KEY REFERENCES ${ns}properties(id),enabled INTEGER NOT NULL,day INTEGER NOT NULL,starts TEXT NOT NULL,last_run TEXT);
 CREATE TABLE IF NOT EXISTS ${ns}rent_runs(id TEXT PRIMARY KEY REFERENCES ${ns}invoices(id),tenant_id TEXT NOT NULL REFERENCES ${ns}tenants(id),period TEXT NOT NULL,UNIQUE(tenant_id,period));
 CREATE TABLE IF NOT EXISTS ${ns}maintenance(id TEXT PRIMARY KEY,unit_id TEXT NOT NULL REFERENCES ${ns}units(id),title TEXT NOT NULL,priority TEXT NOT NULL,status TEXT NOT NULL,date TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ${ns}leads(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL,interest TEXT NOT NULL,status TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ${ns}activity(id TEXT PRIMARY KEY,message TEXT NOT NULL,date TEXT NOT NULL);
+${collectionSchema(ns)}
 ${mailSchema(ns)}`;
 async function init() {
   const db = client();
@@ -197,7 +211,17 @@ export async function database() {
   await globalDb.reosInits.get(file);
   return client();
 }
-export async function snapshot() {
+export async function signedLease(id: string) {
+  const result = await (
+    await database()
+  ).execute({ sql: `SELECT file FROM ${prefix()}signed_leases WHERE id=?`, args: [id] });
+  if (!result.rows.length) throw new HttpError(404, 'Signed copy unavailable');
+  return result.rows[0];
+}
+export async function getProof(id: string, kind: string) {
+  return proof(await database(), prefix(), id, kind);
+}
+export async function snapshot(role: string, propertyId?: string) {
   const db = await database();
   const ns = prefix();
   const names = [
@@ -206,6 +230,9 @@ export async function snapshot() {
     'tenants',
     'invoices',
     'payments',
+    'collections',
+    'leases',
+    'signed_leases',
     'expenses',
     'vouchers',
     'suppliers',
@@ -223,13 +250,64 @@ export async function snapshot() {
   // Read the complete tenant snapshot in one Turso round trip.
   const results = await db.batch(
     names.map((name) =>
-      name === 'deliveries'
-        ? `SELECT id,invoice_id,payment_id,kind,recipient,status,created FROM ${ns}deliveries ORDER BY rowid DESC`
-        : `SELECT * FROM ${ns}${name}`,
+      name === 'leases' || name === 'signed_leases'
+        ? ['owner', 'admin', 'editor'].includes(role)
+          ? name === 'leases'
+            ? `SELECT * FROM ${ns}leases ORDER BY rowid DESC`
+            : `SELECT id,lease_id,uploaded_by,created FROM ${ns}signed_leases ORDER BY rowid`
+          : 'SELECT 1 WHERE 0'
+        : name === 'collections'
+          ? `SELECT c.id,c.invoice_id,c.amount,c.method,c.received,c.receipt,c.reference,c.status,c.deposited,c.resolved,
+      ${finance(role) ? 'c.cheque,' : ''}(SELECT group_concat(kind) FROM ${ns}proofs WHERE id=c.id) docs
+      FROM ${ns}collections c`
+          : name === 'reviews'
+            ? `SELECT r.*,s.signer,s.signed_at,s.ink FROM ${ns}reviews r LEFT JOIN ${ns}voucher_signatures s ON s.id=r.id`
+            : name === 'vouchers' || name === 'expenses'
+              ? `SELECT v.*,t.expense_type FROM ${ns}${name} v LEFT JOIN ${ns}expense_types t ON t.id=v.id`
+              : name === 'deliveries'
+                ? `SELECT id,invoice_id,payment_id,kind,recipient,status,created FROM ${ns}deliveries ORDER BY rowid DESC`
+                : `SELECT * FROM ${ns}${name}`,
     ),
     'read',
   );
-  return Object.fromEntries(names.map((name, i) => [name, results[i].rows]));
+  const data = Object.fromEntries(names.map((name, i) => [name, results[i].rows]));
+  if (role === 'landlord') {
+    const scoped: typeof data = {};
+    for (const name of names) scoped[name] = [];
+    if (!propertyId) return scoped;
+    for (const name of ['properties', 'units', 'expenses'])
+      scoped[name] = data[name].filter(
+        (r) => (name === 'properties' ? r.id : r.property_id) === propertyId,
+      );
+    const ids = (name: string) => new Set(scoped[name].map((r) => r.id));
+    const units = ids('units');
+    scoped.tenants = data.tenants
+      .filter((r) => units.has(r.unit_id))
+      .map((r) => ({ ...r, email: '', phone: '' }));
+    const tenants = ids('tenants');
+    scoped.invoices = data.invoices.filter((r) => tenants.has(r.tenant_id));
+    const invoices = ids('invoices');
+    scoped.payments = data.payments
+      .filter((r) => invoices.has(r.invoice_id))
+      .map((r) => ({ ...r, reference: 'Private' }));
+    scoped.maintenance = data.maintenance.filter((r) => units.has(r.unit_id));
+    return scoped;
+  }
+  if (role === 'caretaker')
+    for (const k of [
+      'vouchers',
+      'reviews',
+      'expenses',
+      'suppliers',
+      'voucher_suppliers',
+      'mail_settings',
+      'activity',
+      'leads',
+      'deliveries',
+      'drafts',
+    ])
+      data[k] = [];
+  return data;
 }
 const text = z.string().trim().min(1).max(250),
   date = z
@@ -253,8 +331,9 @@ const commands = z.discriminatedUnion('action', [
     action: z.literal('unit'),
     property_id: text,
     name: text,
-    type: z.enum(['One bedroom', 'Two bedroom', 'Studio', 'Three bedroom']),
-    rent: amount,
+    type: z.enum(['One bedroom', 'Two bedroom', 'Studio', 'Three bedroom', 'Other']),
+    non_lettable: z.literal('yes').optional(),
+    rent: amount.optional(),
   }),
   z.object({
     action: z.literal('tenant'),
@@ -286,13 +365,21 @@ const commands = z.discriminatedUnion('action', [
     description: text,
   }),
   z.object({
-    action: z.literal('payment'),
-    invoice_id: text,
-    amount,
-    method: z.enum(['Cash', 'Bank transfer', 'Mobile money']),
-    date,
-    reference: text,
+    action: z.literal('lease'),
+    tenant_id: text,
+    terms: z.string().trim().min(1).max(30000),
+    landlord: text,
   }),
+  z.object({
+    action: z.literal('signed-lease'),
+    lease_id: text,
+    file: z
+      .string()
+      .max(3800000)
+      .regex(/^data:(application\/pdf|image\/(jpeg|png|webp));base64,[A-Za-z0-9+/]+=*$/),
+  }),
+  paymentSchema,
+  statusSchema,
   z.object({
     action: z.literal('supplier'),
     id: text.optional(),
@@ -307,6 +394,8 @@ const commands = z.discriminatedUnion('action', [
     action: z.literal('review'),
     id: text,
     decision: z.enum(['Approved', 'Rejected']),
+    signature: z.string().trim().max(100).optional(),
+    ink: z.string().max(32000).optional(),
     note: z.string().trim().max(250).default(''),
   }),
   z.object({
@@ -322,6 +411,7 @@ const commands = z.discriminatedUnion('action', [
     property_id: text,
     payee: text,
     category: text,
+    expense_type: z.enum(expenseTypes).default('Operating'),
     description: text,
     amount: amount.refine((n) => n >= 0.01),
     date,
@@ -341,6 +431,7 @@ const commands = z.discriminatedUnion('action', [
     action: z.literal('expense'),
     property_id: text,
     category: text,
+    expense_type: z.enum(expenseTypes).default('Operating'),
     description: text,
     amount,
     date,
@@ -385,6 +476,12 @@ export async function mutate(
       throw new HttpError(400, 'Record not found');
   };
   try {
+    if (command.action === 'voucher' || command.action === 'expense') {
+      await tx.execute({
+        sql: `INSERT INTO ${ns}expense_types VALUES (?,?)`,
+        args: [id, command.expense_type],
+      });
+    }
     switch (command.action) {
       case 'property':
         await tx.execute({
@@ -393,6 +490,10 @@ export async function mutate(
         });
         break;
       case 'unit':
+        if (!command.non_lettable && !command.rent)
+          throw new HttpError(400, 'Enter the monthly rent for a lettable unit');
+        if (command.non_lettable && command.rent)
+          throw new HttpError(400, 'Non-lettable units cannot have rent');
         await exists('properties', command.property_id);
         if (
           (
@@ -410,8 +511,8 @@ export async function mutate(
             command.property_id,
             command.name,
             command.type,
-            cents(command.rent),
-            'Available',
+            cents(command.rent ?? 0),
+            command.non_lettable ? 'Non-lettable' : 'Available',
           ],
         });
         break;
@@ -509,41 +610,61 @@ export async function mutate(
           delivery = await enqueue(tx, ns, `INV-${id.slice(0, 8).toUpperCase()}`);
         if (command.mode === 'draft') activity = 'Invoice draft saved';
         break;
-      case 'payment': {
-        const invoice = (
+      case 'lease': {
+        if (!['owner', 'admin', 'editor'].includes(actor.role))
+          throw new HttpError(403, 'Lease access required');
+        const details = (
           await tx.execute({
-            sql: `SELECT amount FROM ${ns}invoices WHERE id=?`,
-            args: [command.invoice_id],
+            sql: `SELECT t.name tenant,t.start,t.end,u.name unit,u.rent,p.name property,p.address,p.currency
+        FROM ${ns}tenants t JOIN ${ns}units u ON t.unit_id=u.id JOIN ${ns}properties p ON u.property_id=p.id WHERE t.id=?`,
+            args: [command.tenant_id],
           })
         ).rows[0];
-        if (!invoice) throw new HttpError(400, 'Invoice not found');
-        const paid = Number(
-          (
-            await tx.execute({
-              sql: `SELECT COALESCE(SUM(amount),0) AS paid FROM ${ns}payments WHERE invoice_id=?`,
-              args: [command.invoice_id],
-            })
-          ).rows[0].paid,
-        );
-        if (cents(command.amount) > Number(invoice.amount) - paid)
-          throw new HttpError(400, 'Payment exceeds outstanding balance');
+        if (!details) throw new HttpError(404, 'Tenant unavailable');
         await tx.execute({
-          sql: `INSERT INTO ${ns}payments VALUES (?,?,?,?,?,?)`,
+          sql: `INSERT INTO ${ns}leases(id,tenant_id,terms,details,prepared_by) VALUES(?,?,?,?,?)`,
           args: [
             id,
-            command.invoice_id,
-            cents(command.amount),
-            command.method,
-            command.date,
-            command.reference,
+            command.tenant_id,
+            command.terms,
+            JSON.stringify({ ...details, manager: actor.name, landlord: command.landlord }),
+            actor.userName,
           ],
         });
-        if (
-          (await tx.execute(`SELECT receipts FROM ${ns}mail_settings WHERE id=1`)).rows[0]?.receipts
-        )
-          delivery = await enqueue(tx, ns, command.invoice_id, id);
         break;
       }
+      case 'signed-lease': {
+        if (!['owner', 'admin', 'editor'].includes(actor.role))
+          throw new HttpError(403, 'Lease access required');
+        await exists('leases', command.lease_id);
+        const bytes = Buffer.from(command.file.split(',')[1], 'base64');
+        const signature = bytes.subarray(0, 12).toString('hex');
+        const mime = command.file.slice(5, command.file.indexOf(';'));
+        if (
+          !(
+            (mime === 'application/pdf' && signature.startsWith('255044462d')) ||
+            (mime === 'image/jpeg' && signature.startsWith('ffd8ff')) ||
+            (mime === 'image/png' && signature.startsWith('89504e470d0a1a0a')) ||
+            (mime === 'image/webp' &&
+              signature.startsWith('52494646') &&
+              signature.endsWith('57454250'))
+          )
+        )
+          throw new HttpError(400, 'Invalid signed file');
+        await tx.execute({
+          sql: `INSERT INTO ${ns}signed_leases(id,lease_id,file,uploaded_by) VALUES(?,?,?,?)`,
+          args: [id, command.lease_id, command.file, actor.userName],
+        });
+        break;
+      }
+      case 'payment':
+      case 'cheque-status':
+        delivery = await collect(tx, ns, id, actor, command);
+        activity =
+          command.action === 'payment'
+            ? command.method + ' received by ' + actor.userName
+            : 'Cheque ' + command.id + ' ' + command.next + ' by ' + actor.userName;
+        break;
       case 'supplier': {
         await exists('properties', command.property_id);
         if (
@@ -611,22 +732,40 @@ export async function mutate(
         break;
       }
       case 'review': {
-        if (!['owner', 'admin'].includes(actor.role))
-          throw new HttpError(403, 'Only administrators can review vouchers');
+        if (actor.role !== 'owner')
+          throw new HttpError(403, 'Only the organization owner can review vouchers');
         if (command.decision === 'Rejected' && !command.note)
           throw new HttpError(400, 'Give a reason for rejecting this voucher');
+        const at = new Date().toISOString();
+        const approving = command.decision === 'Approved';
+        if (approving && command.signature !== actor.userName.trim())
+          throw new HttpError(400, 'Sign with your account name to approve this voucher');
+        const ink = command.ink || '[]';
+        if (approving && command.ink) {
+          try {
+            const point = z.tuple([
+              z.number().int().min(0).max(400),
+              z.number().int().min(0).max(110),
+            ]);
+            z.array(z.array(point).min(2).max(2000)).max(80).parse(JSON.parse(ink));
+          } catch {
+            throw new HttpError(400, 'Invalid signature. Clear it and sign again.');
+          }
+        }
+        // Preserve prior reviews. An unpaid legacy approval still needs the owner's signature.
         const review = await tx.execute({
           sql: `INSERT OR IGNORE INTO ${ns}reviews SELECT id,?,?,?,?,? FROM ${ns}vouchers WHERE id=? AND status='Pending'`,
-          args: [
-            command.decision,
-            actor.userName,
-            actor.userId,
-            new Date().toISOString(),
-            command.note,
-            command.id,
-          ],
+          args: [command.decision, actor.userName, actor.userId, at, command.note, command.id],
         });
-        if (!review.rowsAffected)
+        if (approving) {
+          const signed = await tx.execute({
+            sql: `INSERT OR IGNORE INTO ${ns}voucher_signatures SELECT v.id,?,?,?,? FROM ${ns}vouchers v
+              JOIN ${ns}reviews r ON r.id=v.id WHERE v.id=? AND v.status='Pending' AND r.decision='Approved'`,
+            args: [actor.userId, actor.userName, at, ink, command.id],
+          });
+          if (!signed.rowsAffected)
+            throw new HttpError(409, 'Voucher is unavailable or already signed');
+        } else if (!review.rowsAffected)
           throw new HttpError(409, 'Voucher is unavailable or already reviewed');
         if (command.decision === 'Rejected')
           await tx.execute({
@@ -676,7 +815,7 @@ export async function mutate(
           if (
             !(
               await tx.execute({
-                sql: `SELECT 1 FROM ${ns}reviews WHERE id=? AND decision='Approved'`,
+                sql: `SELECT 1 FROM ${ns}voucher_signatures WHERE id=?`,
                 args: [v.id],
               })
             ).rows.length
@@ -696,6 +835,10 @@ export async function mutate(
           await tx.execute({
             sql: `INSERT INTO ${ns}expenses VALUES(?,?,?,?,?,?)`,
             args: [id, v.property_id, v.category, v.description, v.amount, payment.date],
+          });
+          await tx.execute({
+            sql: `INSERT INTO ${ns}expense_types SELECT ?,expense_type FROM ${ns}expense_types WHERE id=?`,
+            args: [id, v.id],
           });
         }
         const status = payment ? 'Paid' : 'Cancelled';
@@ -806,7 +949,8 @@ async function generateRent(tx: Transaction, ns: string, today: string, property
   // Create rent in time for an advance reminder, including across month boundaries.
   const lead = (await tx.execute(`SELECT before_days FROM ${ns}mail_settings WHERE id=1`)).rows[0];
   const through = new Date(Date.parse(today) + Number(lead?.before_days || 0) * 86400000)
-    .toISOString().slice(0, 10);
+    .toISOString()
+    .slice(0, 10);
   const created = await tx.execute({
     sql: `WITH RECURSIVE dates(due) AS (
     SELECT ? UNION ALL SELECT date(due,'+1 month') FROM dates WHERE date(due,'+1 month')<=?

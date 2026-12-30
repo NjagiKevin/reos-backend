@@ -143,6 +143,7 @@ export function WorkspaceTools({
   open,
   alerts,
   writable,
+  canWrite,
   initials,
   onCreate,
   onSelect,
@@ -152,6 +153,7 @@ export function WorkspaceTools({
   open: boolean;
   alerts: { label: string; href: string; count: number }[];
   writable: boolean;
+  canWrite: (action: string) => boolean;
   initials: string;
   onCreate: (name: string) => void;
   onSelect: (r: Row, kind: string) => void;
@@ -279,7 +281,9 @@ export function WorkspaceTools({
           {panel === 'new' && (
             <div className="create-grid">
               {shortcuts
-                .filter(([key]) => property || ['property', 'lead'].includes(key))
+                .filter(
+                  ([key]) => canWrite(key) && (property || ['property', 'lead'].includes(key)),
+                )
                 .map(([key, label, Icon]) => (
                   <button
                     key={key}

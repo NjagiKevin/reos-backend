@@ -151,7 +151,7 @@ export function Portfolio({
       collected,
       billed: sum(due),
       occupied: units.filter((u) => u.status === 'Occupied').length,
-      count: units.length,
+      count: units.filter((u) => u.status !== 'Non-lettable').length,
     };
   });
   const total = properties.reduce(

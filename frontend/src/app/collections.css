@@ -1,0 +1,123 @@
+﻿.modal.collection-modal {
+  width: min(100%, 1020px);
+}
+.capture-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 26px;
+  margin: 20px 0;
+  align-items: start;
+}
+.capture-grid section {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.capture-grid h3,
+.collection-history h2 {
+  color: #173f32;
+  margin: 0 0 9px;
+}
+.capture-grid p,
+.collection-history p {
+  font-size: 13px;
+  line-height: 1.55;
+  margin: 8px 0;
+}
+.capture-row,
+.capture-check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.capture-row label {
+  flex: 1;
+  min-width: 0;
+}
+.capture-row input {
+  width: 100%;
+  margin-top: 5px;
+}
+.capture-row input::file-selector-button {
+  background: #e4efe6;
+  color: #18513e;
+  border: 0;
+  padding: 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.capture-grid input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+.proof-preview {
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+  border: 1px solid #cbded0;
+  padding: 14px;
+  border-radius: 10px;
+}
+.proof-preview img {
+  max-height: 420px;
+  width: 100%;
+  object-fit: contain;
+}
+.proof-preview pre {
+  white-space: pre-wrap;
+  max-height: 240px;
+  overflow: auto;
+}
+.proof-preview a,
+.proof-preview summary {
+  color: #11594b;
+  cursor: pointer;
+  text-decoration: underline;
+}
+.collection-history {
+  padding: 22px;
+  margin: 18px 0;
+}
+.collection-list {
+  max-height: 290px;
+  overflow: auto;
+}
+.capture-record {
+  display: grid;
+  width: 100%;
+  grid-template-columns: 1fr 1.5fr 1fr 0.7fr;
+  text-align: left;
+  background: white;
+  color: #254535;
+  gap: 12px;
+  font-size: 13px;
+  padding: 14px 8px;
+  border: none;
+  border-top: 1px solid #dde5de;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.capture-record:hover,
+.capture-record:focus {
+  background: #edf4ea;
+}
+.capture-grid .button {
+  margin: 5px;
+}
+@media (max-width: 740px) {
+  .capture-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+  .capture-record {
+    grid-template-columns: 1fr 1fr;
+  }
+  .capture-grid .field {
+    min-width: 0;
+  }
+  .capture-grid select {
+    min-width: 0;
+  }
+}

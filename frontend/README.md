@@ -40,3 +40,13 @@ Deploy the Next.js project with root directory `frontend` and Node 24. Keep prev
 Vercel runs GET /api/cron/billing with a bearer secret daily during the 05 UTC hour. A persistent Node server runs the same job every five minutes. Use only one production scheduler. Check run logs and delivery history for failures. Each pass processes up to 100 queued messages per organization. For larger batches or same-day retries, use more frequent cron on a compatible plan. Missed rent is created on the next run. Reminders and invoice emails are date-specific and are not backfilled.
 
 Enable **Rent billing** per property. In **Settings → Tenant emails**, select scheduled invoices and automatic receipts, set payment instructions and choose reminder days. Three days before and three days after is a suggested starting point. Zero disables that reminder. Advance reminders create rent invoices early. Check existing unpaid invoices before enabling reminders. Test with an inbox you control before enabling customer mail.
+
+## Company access and records
+
+The company owner invites teammates in Settings. New staff choose Join by invitation and enter their email and one-time code within seven days. For an existing account, the owner assigns access directly. The organization selector distinguishes roles when businesses share a name. Existing workspaces remain separate. Landlords receive a read-only view of the property selected by the company owner.
+
+Only the company owner signs voucher approvals. A typed name is required and a pen or touch drawing is optional. A prior approval without an electronic signature requires owner sign-off before settlement. Already paid vouchers retain their original history.
+
+In Payments, select an outstanding invoice and supply the book receipt number or the original photo. OCR runs locally in the browser using the English assets built by ocr-assets.cjs. Review handwritten or faint text carefully. Finance users can compare the original with saved fields in the receipt book. Only clearance posts a cheque to income and the tenant's balance. The app will refuse clearance if the payment would exceed the remaining balance.
+
+In Lease agreements, choose a tenant, enter the landlord and approved terms, and save a version before printing. Upload the signed copy as a PDF or one image per page. Each upload is retained. Owners, admins and editors can manage those agreements. Receipt and cheque images are accessible only to the owner, admins and accountants. Keep original files within the limits shown on the upload forms.

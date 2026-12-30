@@ -112,6 +112,7 @@ function schedules(p: Statement): Sheet[] {
         'Payee',
         'Method',
         'Reference',
+        'Expense type',
       ],
       amounts: [3],
       total: true,
@@ -124,6 +125,7 @@ function schedules(p: Statement): Sheet[] {
         r.payee,
         r.method,
         r.reference,
+        r.expense_type || '',
       ]),
     },
     {
@@ -186,6 +188,9 @@ function schedules(p: Statement): Sheet[] {
         'Reviewer',
         'Reviewed at',
         'Review note',
+        'Expense type',
+        'Signed by',
+        'Signed at',
       ],
       amounts: [5],
       rows: p.vouchers.map((v) => [
@@ -205,6 +210,9 @@ function schedules(p: Statement): Sheet[] {
         v.reviewer || '',
         v.reviewed_at || '',
         v.note || '',
+        v.expense_type || '',
+        v.signer || '',
+        v.signed_at || '',
       ]),
     },
     {
@@ -446,6 +454,7 @@ export async function voucherPdf(org: string, property: string, v: Row) {
     ['Issued', v.date],
     ['Payee', v.payee],
     ['Category', v.category],
+    ['Expense type', v.expense_type || '-'],
     ['Purpose', v.description],
     ['Prepared by', v.prepared_by],
   ];
@@ -472,19 +481,48 @@ export async function voucherPdf(org: string, property: string, v: Row) {
   for (const [label, value] of fields) {
     doc.setFontSize(11);
     const lines = doc.splitTextToSize(String(value), 348);
-    const h = 22 + lines.length * 14;
+    const h = 15 + lines.length * 14;
     if (y + h > 785) next();
     doc.setDrawColor(205, 222, 212).line(40, y - 16, 553, y - 16);
     doc.setTextColor(76, 101, 88).text(String(label), 40, y);
     doc.setTextColor(22, 59, 45).text(lines, 190, y);
     y += h;
   }
-  if (y > 695) next();
-  if (!['Rejected', 'Cancelled'].includes(String(v.status))) {
+  if (v.signer || !['Rejected', 'Cancelled'].includes(String(v.status))) {
+    if (y > 683) next();
+    if (v.signer) {
+      const strokes: [number, number][][] = JSON.parse(String(v.ink || '[]'));
+      doc.setDrawColor(24, 70, 56).setLineWidth(1.25);
+      for (const stroke of strokes) {
+        for (let i = 1; i < stroke.length; i++) {
+          const [x1, y1] = stroke[i - 1],
+            [x2, y2] = stroke[i];
+          doc.line(42 + x1 * 0.4, y + y1 * 0.4, 42 + x2 * 0.4, y + y2 * 0.4);
+        }
+      }
+      if (!strokes.length) {
+        doc.setFont('times', 'italic').setFontSize(20);
+        const name = String(v.signer);
+        doc
+          .setFontSize(Math.min(20, (20 * 218) / Math.max(1, doc.getTextWidth(name))))
+          .text(name, 41, y + 34);
+        doc.setFont('helvetica', 'normal');
+      }
+      doc
+        .setFontSize(9)
+        .text('Signed electronically by ' + v.signer, 40, y + 81, { maxWidth: 500 });
+      doc.setDrawColor(205, 222, 212).setLineWidth(0.5);
+    }
     doc.line(40, y + 48, 265, y + 48).line(315, y + 48, 553, y + 48);
     doc
       .setFontSize(10)
-      .text('Authorized by / date', 40, y + 66)
+      .text(
+        v.signer
+          ? 'Owner signature / ' + String(v.signed_at).slice(0, 19).replace('T', ' ') + ' UTC'
+          : 'Authorized by / date',
+        40,
+        y + 66,
+      )
       .text('Received by / date', 315, y + 66);
   }
   doc

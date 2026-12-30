@@ -42,6 +42,7 @@ function formatMessage(r: Row, org: string) {
     ['Invoice total', money(r.amount)],
     ...(receipt
       ? [
+          ...(r.receipt_no ? [['Receipt number', r.receipt_no]] : []),
           ['Payment received', money(r.received)],
           ['Paid on', r.paid_on],
           ['Method', r.method],
@@ -111,10 +112,10 @@ export async function deliver(db: Client, ns: string, org: string, id: string) {
       await db.execute({
         sql: `SELECT d.*,t.name tenant,t.email,u.name unit,p.name property,p.currency,i.amount,i.description,i.due,
  i.amount-COALESCE((SELECT sum(amount) FROM ${ns}payments WHERE invoice_id=i.id),0) balance,
- a.amount received,a.date paid_on,a.method,a.reference,s.instructions,s.accent,s.before_days,s.after_days,s.scheduled
+ c.receipt receipt_no,a.amount received,a.date paid_on,a.method,a.reference,s.instructions,s.accent,s.before_days,s.after_days,s.scheduled
  FROM ${ns}deliveries d JOIN ${ns}invoices i ON i.id=d.invoice_id JOIN ${ns}tenants t ON t.id=i.tenant_id
  JOIN ${ns}units u ON u.id=t.unit_id JOIN ${ns}properties p ON p.id=u.property_id
- LEFT JOIN ${ns}payments a ON a.id=d.payment_id AND a.invoice_id=i.id LEFT JOIN ${ns}mail_settings s ON s.id=1 WHERE d.id=?`,
+ LEFT JOIN ${ns}payments a ON a.id=d.payment_id AND a.invoice_id=i.id LEFT JOIN ${ns}collections c ON c.id=a.id LEFT JOIN ${ns}mail_settings s ON s.id=1 WHERE d.id=?`,
         args: [id],
       })
     ).rows[0];

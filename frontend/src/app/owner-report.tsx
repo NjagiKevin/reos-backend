@@ -256,7 +256,7 @@ export default function OwnerReport(p: Props) {
               .map((e) => (
                 <tr key={e.id}>
                   <td>
-                    <strong>{String(e.category)}</strong>
+                    <strong>{String(e.category)}{e.expense_type && ' ? ' + e.expense_type}</strong>
                     <small>
                       {String(e.description)}
                       {e.voucher && ' / ' + e.payee + ' / ' + e.voucher}

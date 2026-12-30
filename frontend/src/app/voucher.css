@@ -1,0 +1,90 @@
+.pv-summary,
+.pv-signed {
+  display: grid;
+  gap: 7px;
+  margin: 15px 0;
+  padding: 16px;
+  border-radius: 8px;
+  background: #f1f6f2;
+  color: #174d3d;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.pv-summary strong {
+  font-size: 19px;
+}
+.pv-ink-heading,
+.pv-unit-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+}
+.pv-unit-toggle {
+  justify-content: flex-start;
+  margin: 16px 0;
+}
+.pv-pad {
+  background: #fafcfb;
+  border: 1px dashed #85a294;
+  color: #124338;
+  display: block;
+  cursor: crosshair;
+  touch-action: none;
+  border-radius: 8px;
+  width: 100%;
+  aspect-ratio: 400/110;
+  margin-top: 8px;
+}
+.pv-signed {
+  break-inside: avoid;
+  border: 1px solid #cbdad4;
+}
+.pv-signed svg {
+  width: min(220px, 100%);
+}
+.pv-signed em {
+  font:
+    italic 26px Georgia,
+    serif;
+}
+.pv-signed span,
+.pv-signed small {
+  font-size: 11px;
+}
+.pv-print-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+@media print {
+  body:has(.pv-document) .app,
+  body:has(.pv-document) aside,
+  body:has(.pv-document) .nav-scrim,
+  .pv-document button,
+  .pv-document .pv-print-actions {
+    display: none !important;
+  }
+  body:has(.pv-document),
+  body:has(.pv-document) .modal-backdrop,
+  .modal.pv-document {
+    display: block !important;
+    position: static !important;
+    height: auto !important;
+    max-height: none !important;
+    width: 100% !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: white !important;
+    box-shadow: none !important;
+  }
+  .pv-document .detail-row {
+    padding: 8px 0;
+    break-inside: avoid;
+  }
+  .pv-document h2 {
+    margin: 10px 0;
+  }
+}

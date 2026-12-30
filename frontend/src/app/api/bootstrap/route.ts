@@ -7,7 +7,11 @@ export async function GET(req: NextRequest) {
     const { user, organizations } = await sessionAccess(req);
     const preferred = req.headers.get('x-organization-id');
     const current = organizations.find((o) => o.id === preferred) ?? organizations[0];
-    const records = current ? await inOrganization(current.database_file, snapshot) : null;
+    const records = current
+      ? await inOrganization(current.database_file, () =>
+          snapshot(current.role, current.propertyId),
+        )
+      : null;
     return NextResponse.json(
       {
         user,

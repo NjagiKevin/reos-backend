@@ -1,0 +1,21 @@
+export const expenseTypes = ['Operating', 'Capital', 'Other'] as const;
+export const expenseCategories = [
+  'Airtime',
+  'Caretaker',
+  'Cleaning',
+  'Electricity',
+  'Insurance',
+  'Landscaping',
+  'Legal fees',
+  'Maintenance',
+  'Management fees',
+  'Plumbing',
+  'Repairs',
+  'Security',
+  'Supplies',
+  'Taxes and permits',
+  'Transport',
+  'Waste collection',
+  'Water',
+  'Other',
+];

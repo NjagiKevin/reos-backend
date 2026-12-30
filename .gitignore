@@ -24,3 +24,5 @@ frontend/*.db*
 frontend/*.sqlite*
 artifacts/
 .vercel/
+
+frontend/public/ocr/

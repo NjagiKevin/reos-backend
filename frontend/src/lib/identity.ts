@@ -20,6 +20,8 @@ export async function identity() {
   globalAuth.identityReady ??= db
     .executeMultiple(
       `CREATE TABLE IF NOT EXISTS challenges(email TEXT PRIMARY KEY,challenge TEXT,digest TEXT,expires INTEGER,tries INTEGER,sent INTEGER);
+CREATE TABLE IF NOT EXISTS invitations(digest TEXT PRIMARY KEY,email TEXT NOT NULL,org TEXT NOT NULL,role TEXT NOT NULL,property TEXT,expires INTEGER NOT NULL,UNIQUE(email,org));
+CREATE TABLE IF NOT EXISTS member_scopes(uid TEXT,org TEXT,role TEXT NOT NULL,property TEXT,PRIMARY KEY(uid,org));
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);CREATE TABLE IF NOT EXISTS organizations(id TEXT PRIMARY KEY,name TEXT NOT NULL,database_file TEXT UNIQUE NOT NULL);CREATE TABLE IF NOT EXISTS memberships(user_id TEXT NOT NULL REFERENCES users(id),organization_id TEXT NOT NULL REFERENCES organizations(id),role TEXT NOT NULL CHECK(role IN ('owner','admin','editor','viewer')),PRIMARY KEY(user_id,organization_id));CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),expires INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS login_attempts(email TEXT PRIMARY KEY,attempts INTEGER NOT NULL,reset INTEGER NOT NULL);`,
     )
     .catch((error) => {
@@ -64,10 +66,11 @@ export async function sessionAccess(req: NextRequest) {
   if (!token) throw new HttpError(401, 'Sign in to continue');
   const db = await identity();
   const { rows } = await db.execute({
-    sql: `SELECT u.id,u.name,u.email,o.id AS org_id,o.name AS org_name,o.database_file,m.role
+    sql: `SELECT u.id,u.name,u.email,o.id AS org_id,o.name AS org_name,o.database_file,COALESCE(ms.role,m.role) role,ms.property
  FROM sessions s JOIN users u ON u.id=s.user_id
  LEFT JOIN memberships m ON m.user_id=u.id LEFT JOIN organizations o ON o.id=m.organization_id
- WHERE s.token=? AND s.expires>? ORDER BY o.name,o.id`,
+ LEFT JOIN member_scopes ms ON ms.uid=u.id AND ms.org=o.id
+ WHERE s.token=? AND s.expires>? ORDER BY lower(trim(o.name)),m.role='owner',o.id`,
     args: [hash(token), Date.now()],
   });
   const first = rows[0];
@@ -80,6 +83,7 @@ export async function sessionAccess(req: NextRequest) {
         id: String(r.org_id),
         name: String(r.org_name),
         role: String(r.role),
+        propertyId: r.property ? String(r.property) : undefined,
         database_file: String(r.database_file),
       })),
   };
@@ -155,6 +159,40 @@ async function challengeEmail(
     throw new HttpError(503, 'Unable to send verification email. Please try again later.');
   }
 }
+const staffRoles = z.enum(['admin', 'editor', 'accountant', 'caretaker', 'landlord', 'viewer']);
+async function assign(
+  tx: import('@libsql/client').Transaction,
+  uid: string,
+  org: string,
+  role: string,
+  property: string | null,
+) {
+  const scoped = ['accountant', 'caretaker', 'landlord'].includes(role);
+  await tx.execute({
+    sql: 'INSERT INTO memberships VALUES (?,?,?) ON CONFLICT(user_id,organization_id) DO UPDATE SET role=excluded.role',
+    args: [uid, org, scoped ? 'viewer' : role],
+  });
+  await tx.execute({ sql: 'DELETE FROM member_scopes WHERE uid=? AND org=?', args: [uid, org] });
+  if (scoped)
+    await tx.execute({
+      sql: 'INSERT INTO member_scopes VALUES(?,?,?,?)',
+      args: [uid, org, role, property],
+    });
+}
+async function uniqueOrg(db: Client, name: string) {
+  if (
+    (
+      await db.execute({
+        sql: 'SELECT 1 FROM organizations WHERE lower(trim(name))=lower(?) LIMIT 1',
+        args: [name],
+      })
+    ).rows.length
+  )
+    throw new HttpError(
+      409,
+      'That organization name is in use. Ask the company owner for an invitation or choose another name.',
+    );
+}
 export async function authAction(req: NextRequest) {
   checkOrigin(req);
   let body;
@@ -181,7 +219,9 @@ export async function authAction(req: NextRequest) {
     });
     if (body.action === 'signup') {
       const name = z.string().trim().min(1).max(100).parse(body.name);
-      const orgName = z.string().trim().min(1).max(100).parse(body.organization);
+      const invite = body.invite ? hash(z.string().trim().min(20).max(100).parse(body.invite)) : '';
+      const orgName = invite ? '' : z.string().trim().min(1).max(100).parse(body.organization);
+      if (!invite) await uniqueOrg(db, orgName);
       const claim = Boolean(body.setupCode);
       if (claim && (process.env.LANAI_TEST_MODE !== '1' || process.env.TURSO_DATABASE_URL))
         throw new HttpError(400, 'Invalid signup request');
@@ -205,6 +245,19 @@ export async function authAction(req: NextRequest) {
           .length
       )
         throw new HttpError(400, 'Unable to create account with that email');
+      if (
+        invite &&
+        !(
+          await db.execute({
+            sql: 'SELECT 1 FROM invitations WHERE digest=? AND email=? AND expires>?',
+            args: [invite, c.email, Date.now()],
+          })
+        ).rows.length
+      )
+        throw new HttpError(
+          400,
+          'Check the invitation code and email or ask for a new invitation.',
+        );
       const pending =
         process.env.LANAI_OTP_ENABLED === 'true' &&
         (await challengeEmail(db, c.email, 'signup', body));
@@ -212,34 +265,61 @@ export async function authAction(req: NextRequest) {
       const encoded = passwordHash(c.password);
       const id = randomUUID();
       const org = randomUUID();
-      // Commit signup and the initial session together in one Turso request.
-      try {
-        await db.batch(
-          [
-            {
-              sql: 'INSERT INTO users (id,name,email,password) VALUES (?,?,?,?)',
-              args: [id, name, c.email, encoded],
-            },
-            {
-              sql: 'INSERT INTO organizations (id,name,database_file) VALUES (?,?,?)',
-              args: [org, orgName, claim ? 'reos-demo.db' : `org-${org}.db`],
-            },
-            {
-              sql: 'INSERT INTO memberships (user_id,organization_id,role) VALUES (?,?,?)',
-              args: [id, org, 'owner'],
-            },
-            session(id),
-          ],
-          'write',
-        );
-      } catch (error) {
-        if (
-          error instanceof Error &&
-          error.message.includes('UNIQUE constraint failed: users.email')
-        )
-          throw new HttpError(400, 'Unable to create account with that email');
-        throw error;
-      }
+      if (invite) {
+        const tx = await db.transaction('write');
+        try {
+          const row = (
+            await tx.execute({
+              sql: 'DELETE FROM invitations WHERE digest=? AND email=? AND expires>? RETURNING *',
+              args: [invite, c.email, Date.now()],
+            })
+          ).rows[0];
+          if (!row) throw new HttpError(409, 'Invitation already used or expired');
+          await tx.execute({
+            sql: 'INSERT INTO users VALUES (?,?,?,?)',
+            args: [id, name, c.email, encoded],
+          });
+          await assign(
+            tx,
+            id,
+            String(row.org),
+            staffRoles.parse(row.role),
+            row.property ? String(row.property) : null,
+          );
+          await tx.execute(session(id));
+          await tx.commit();
+        } finally {
+          tx.close();
+        }
+      } else
+        // Commit signup and the initial session together in one Turso request.
+        try {
+          await db.batch(
+            [
+              {
+                sql: 'INSERT INTO users (id,name,email,password) VALUES (?,?,?,?)',
+                args: [id, name, c.email, encoded],
+              },
+              {
+                sql: 'INSERT INTO organizations (id,name,database_file) VALUES (?,?,?)',
+                args: [org, orgName, claim ? 'reos-demo.db' : `org-${org}.db`],
+              },
+              {
+                sql: 'INSERT INTO memberships (user_id,organization_id,role) VALUES (?,?,?)',
+                args: [id, org, 'owner'],
+              },
+              session(id),
+            ],
+            'write',
+          );
+        } catch (error) {
+          if (
+            error instanceof Error &&
+            error.message.includes('UNIQUE constraint failed: users.email')
+          )
+            throw new HttpError(400, 'Unable to create account with that email');
+          throw error;
+        }
     } else {
       await db.execute({
         sql: 'INSERT INTO login_attempts VALUES (?,1,?) ON CONFLICT(email) DO UPDATE SET attempts=CASE WHEN reset<? THEN 1 ELSE attempts+1 END,reset=CASE WHEN reset<? THEN excluded.reset ELSE reset END',
@@ -289,6 +369,7 @@ export async function authAction(req: NextRequest) {
   if (body.action === 'organization') {
     const name = z.string().trim().min(1).max(100).parse(body.name),
       id = randomUUID();
+    await uniqueOrg(db, name);
     await db.batch(
       [
         { sql: 'INSERT INTO organizations VALUES (?,?,?)', args: [id, name, `org-${id}.db`] },
@@ -301,8 +382,9 @@ export async function authAction(req: NextRequest) {
   if (body.action === 'member' || body.action === 'remove') {
     const org = await organization(req);
     const email = z.string().trim().email().toLowerCase().parse(body.email);
-    const role =
-      body.action === 'remove' ? null : z.enum(['admin', 'editor', 'viewer']).parse(body.role);
+    const role = body.action === 'remove' ? null : staffRoles.parse(body.role);
+    const property = role === 'landlord' ? z.string().min(1).max(200).parse(body.property) : null;
+    let inviteCode = '';
     const tx = await db.transaction('write');
     try {
       // Recheck the caller and target under the same write lock as the change.
@@ -314,36 +396,67 @@ export async function authAction(req: NextRequest) {
           })
         ).rows[0]?.role;
       const caller = await membership(org.userId);
-      if (caller !== 'owner' && caller !== 'admin')
-        throw new HttpError(403, 'Only organization administrators can manage members');
+      if (caller !== 'owner')
+        throw new HttpError(403, 'Only the company owner can change team access');
       const member = (
         await tx.execute({ sql: 'SELECT id FROM users WHERE email=?', args: [email] })
       ).rows[0];
-      if (!member) throw new HttpError(400, 'User must create an account before being added');
-      const existing = await membership(String(member.id));
-      if (
-        existing === 'owner' ||
-        (caller === 'admin' && (existing === 'admin' || role === 'admin'))
-      )
-        throw new HttpError(403, 'Cannot change this member');
-      if (role)
+      await tx.execute({
+        sql: 'DELETE FROM invitations WHERE org=? AND email=?',
+        args: [org.id, email],
+      });
+      if (member) {
+        const uid = String(member.id);
+        if ((await membership(uid)) === 'owner')
+          throw new HttpError(403, 'Cannot change the company owner');
+        if (role) await assign(tx, uid, String(org.id), role, property);
+        else {
+          await tx.execute({
+            sql: 'DELETE FROM member_scopes WHERE uid=? AND org=?',
+            args: [uid, org.id],
+          });
+          await tx.execute({
+            sql: 'DELETE FROM memberships WHERE user_id=? AND organization_id=?',
+            args: [uid, org.id],
+          });
+        }
+      } else if (role) {
+        inviteCode = randomBytes(18).toString('hex');
         await tx.execute({
-          sql: 'INSERT INTO memberships VALUES (?,?,?) ON CONFLICT(user_id,organization_id) DO UPDATE SET role=excluded.role',
-          args: [member.id, org.id, role],
+          sql: 'INSERT INTO invitations VALUES (?,?,?,?,?,?)',
+          args: [hash(inviteCode), email, org.id, role, property, Date.now() + 7 * 86400000],
         });
-      else
-        await tx.execute({
-          sql: 'DELETE FROM memberships WHERE user_id=? AND organization_id=?',
-          args: [member.id, org.id],
-        });
+      }
       await tx.commit();
-      return NextResponse.json({ ok: true });
     } catch (e) {
       await tx.rollback();
       throw e;
     } finally {
       tx.close();
     }
+    if (inviteCode) {
+      let sent = false;
+      if (body.sendInvite === 'yes') {
+        try {
+          await sendMail(
+            email,
+            'Lanai invitation from ' + org.name,
+            'Join ' +
+              org.name +
+              ' as ' +
+              role +
+              '. Open Lanai, choose Create account, then Join by invitation. Use this email address and your one-time code ' +
+              inviteCode +
+              '. It expires in seven days.',
+          );
+          sent = true;
+        } catch {
+          /* The owner can share the code privately instead. */
+        }
+      }
+      return NextResponse.json({ inviteCode, sent }, { headers: { 'Cache-Control': 'no-store' } });
+    }
+    return NextResponse.json({ ok: true });
   }
   throw new HttpError(400, 'Unknown action');
 }

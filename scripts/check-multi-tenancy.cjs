@@ -182,6 +182,14 @@ const assert = require('assert/strict');
   );
   const property_id = (await (await read(b, orgB)).json()).properties[0].id;
   const billing = { action: 'billing', enabled: true, property_id, day: 1 };
+  const off = {action:'unit',property_id,name:'Store',type:'Other',non_lettable:'yes'};
+  assert.equal((await write(b,orgB,{...off,rent:100})).status(),400);
+  assert.equal((await write(b,orgB,{...off,non_lettable:undefined})).status(),400);
+  const store = await (await write(b,orgB,off)).json();
+  const saved = (await (await read(b,orgB)).json()).units.find(u=>u.id===store.id);
+  assert.equal(saved.status,'Non-lettable');
+  assert.equal(saved.rent,0);
+  assert.equal((await write(b,orgB,{action:'tenant',name:'Test',email:'test@example.com',phone:'',unit_id:store.id,start:'2026-01-01',end:'2099-01-01'})).status(),400);
   const unit = await (
     await write(b, orgB, {
       action: 'unit',
@@ -225,7 +233,7 @@ const assert = require('assert/strict');
   assert.match(invoiceMail.text,/Organization B/);
   assert.match(invoiceMail.html,/Use account 123/);
   assert.equal(Buffer.from(invoiceMail.attachments[0].content,'base64').subarray(0,4).toString(),'%PDF');
-  const receipt=await write(b,orgB,{action:'payment',invoice_id:send.id,amount:10,method:'Cash',reference:'test-receipt',date:month+'-01'});
+  const receipt=await write(b,orgB,{action:'payment',checked:'yes',receipt:'00126',invoice_id:send.id,amount:10,method:'Cash',reference:'test-receipt',date:month+'-01'});
   assert.equal((await receipt.json()).mail,'Sent');
   assert.match(mailbox().at(-1).text,/Balance due: USD 485.00/);
   assert.match(mailbox().at(-1).text,/test-receipt/);
@@ -234,7 +242,7 @@ const assert = require('assert/strict');
   const voucher = {
     action: 'voucher',
     property_id: 'watifa',
-    payee: 'Night Watch',
+    payee: 'Night Watch', expense_type:'Capital',
     category: 'Security',
     description: 'Gate patrol',
     amount: 145.25,
@@ -254,8 +262,15 @@ const assert = require('assert/strict');
   assert.equal((await write(b, orgB, settle)).status(), 404);
   assert.equal((await (await read(a, orgA)).json()).expenses.length, sa.expenses.length);
   assert.equal((await write(a, orgA, settle)).status(), 409);
-  const review = { action: 'review', id, decision: 'Approved' };
+  const review = { action: 'review', id, decision: 'Approved',signature:'Organization A' };
+  assert.equal((await write(a,orgA,{...review,signature:undefined})).status(),400);
+  assert.equal((await write(a,orgA,{...review,signature:'Someone else'})).status(),400);
+  assert.equal((await write(a,orgA,{...review,ink:'[[[500,2],[1,1]]]'})).status(),400);
+  assert.equal((await write(b,orgA,review)).status(),403);
+  assert.equal((await a.post('/api/auth',{headers:headers(orgA),data:{action:'member',email:'owner-b@example.com',role:'admin'}})).status(),200);
   assert.equal((await write(b, orgA, review)).status(), 403);
+  assert.equal((await write(b,orgA,{...review,signature:'Organization B'})).status(),403);
+  assert.equal((await write(b,orgA,settle)).status(),409);
   assert.equal((await write(a, orgA, review)).status(), 201);
   assert.equal((await write(a, orgA, review)).status(), 409);
   assert.equal((await write(a, orgA, settle)).status(), 201);
@@ -285,6 +300,9 @@ const assert = require('assert/strict');
     409,
   );
   const paid = await (await read(a, orgA)).json();
+  assert.equal(paid.reviews.find(r=>r.id===id).signer,'Organization A');
+  assert.equal(paid.expenses.find(e=>e.id===paid.vouchers.find(v=>v.id===id).expense_id).expense_type,'Capital');
+  console.log('PASS owner-only approval, signature validation, expense type and non-lettable units');
   assert.equal(paid.expenses.length, sa.expenses.length + 1);
   assert.deepEqual(paid.payments, sa.payments);
   assert.equal(
@@ -359,7 +377,12 @@ const assert = require('assert/strict');
   await page.getByRole('button', { name: 'Sign in', exact: true }).first().click();
   await page.screenshot({ path: 'artifacts/lanai-signin.png' });
   await page.getByLabel('Email', { exact: true }).fill('owner-b@example.com');
-  await page.getByLabel('Password', { exact: false }).fill(password);
+  const passwordField = page.locator('input[name=password]');
+  await passwordField.fill(password);
+  await page.getByRole('button',{name:'Show password'}).click();
+  await expect(passwordField).toHaveAttribute('type','text');
+  await page.getByRole('button',{name:'Hide password'}).click();
+  await expect(passwordField).toHaveAttribute('type','password');
   await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   if (process.env.QA_OTP) {
     await page.getByLabel('Verification code').waitFor();
@@ -423,15 +446,23 @@ const assert = require('assert/strict');
   console.log('PASS sidebar navigation reused workspace with no account or workspace requests');
   await page.getByRole('button', { name: 'New voucher' }).click();
   await page.getByLabel('Saved supplier').selectOption({ label: 'City security' });
+  await expect(page.getByLabel('Expense category')).toHaveValue('Security');
+  await page.getByLabel('Expense type').selectOption('Operating');
   for (const [label, value] of [
-    ['Expense category', 'Security'],
     ['Payment purpose', 'Night guard'],
     ['Amount (USD)', '250'],
   ])
     await page.getByLabel(label, { exact: true }).fill(value);
   await page.getByRole('button', { name: 'Save voucher' }).click();
-  page.once('dialog', (dialog) => dialog.accept());
   await page.getByRole('button', { name: 'Approve', exact: true }).click();
+  await page.locator('input[name=signature]').fill('Organization B');
+  const pad = await page.locator('.pv-pad').boundingBox();
+  await page.mouse.move(pad.x+20,pad.y+40);
+  await page.mouse.down();
+  await page.mouse.move(pad.x+60,pad.y+10,{steps:5});
+  await page.mouse.move(pad.x+80,pad.y+60,{steps:5});
+  await page.mouse.up();
+  await page.getByRole('button',{name:'Sign and approve'}).click();
   await page.getByRole('button', { name: 'Mark paid' }).click();
   await page.getByLabel('Payment method').selectOption('Cash');
   await page.getByRole('button', { name: 'Confirm payment' }).click();
@@ -441,8 +472,42 @@ const assert = require('assert/strict');
   await (
     await voucherDownload
   ).saveAs(require('path').join(process.env.REOS_DATA_DIR, 'voucher.pdf'));
+  const other = await write(b, orgB, { ...voucher, property_id, payee:'Unrelated payee',date:new Date().toISOString().slice(0,10) });
+  assert.equal(other.status(),201);
+  await page.reload();
+  await expect(page.getByText('Unrelated payee')).toBeVisible();
+  await page.evaluate(()=>{window.print=()=>{window.didPrint=true}});
+  await page.getByRole('row').filter({hasText:'City security'}).getByRole('button',{name:'Print voucher'}).click();
+  assert.ok(await page.evaluate(()=>window.didPrint));
+  await page.emulateMedia({media:'print'});
+  await expect(page.locator('.app')).toBeHidden();
+  await expect(page.locator('.pv-document')).toHaveCount(1);
+  await expect(page.getByText('Unrelated payee')).toBeHidden();
+  await expect(page.locator('.pv-document')).toContainText('Night guard');
+  await expect(page.locator('.pv-signed polyline')).toBeVisible();
+  await page.pdf({path:require('path').join(process.env.REOS_DATA_DIR,'printed.pdf'),format:'A4'});
+  await page.emulateMedia({media:'screen'});
+  await page.getByRole('button',{name:'Close dialog'}).click();
+  console.log('PASS password visibility, signed voucher PDF and selected voucher printing');
   await page.getByText('View linked expenses').click();
   await expect(page.getByText(/PV-.*City security/)).toBeVisible();
+  await page.getByRole('button',{name:'Record expense',exact:true}).click();
+  await page.getByLabel('Expense category').selectOption('Maintenance');
+  await page.getByLabel('Expense type').selectOption('Capital');
+  await page.getByLabel('Description',{exact:true}).fill('New gate');
+  await page.getByLabel('Amount (USD)',{exact:true}).fill('1200');
+  await page.getByRole('button',{name:'Save expense'}).click();
+  await expect(page.getByRole('row').filter({hasText:'New gate'})).toContainText('Capital');
+  await page.goto(baseURL+'/properties');
+  await page.getByRole('button',{name:'Add unit',exact:true}).first().click();
+  await page.getByLabel('Unit number / name').fill('Pump room');
+  await page.getByLabel('Unit type').selectOption('Other');
+  await page.getByLabel('Non-lettable unit').check();
+  await expect(page.locator('input[name=rent]')).toHaveCount(0);
+  await page.getByRole('button',{name:'Save unit'}).click();
+  await expect(page.getByRole('row').filter({hasText:'Pump room'})).toContainText('Non-lettable');
+  console.log('PASS expense dropdowns and non-lettable unit creation without rent');
+  await require('./check-tenancy-documents.cjs')({page,baseURL,orgB,headers,write,b,read,send,password,otp});
   await page.goto(baseURL + '/');
   await page.getByLabel('Organization', { exact: true }).selectOption(orgA);
   await expect(page.getByLabel('Property', { exact: true })).toContainText('Watifa Apartments');
@@ -536,7 +601,7 @@ const assert = require('assert/strict');
   await orgDialog.getByRole('button', { name: 'Create organization' }).click();
   await expect(
     page.getByLabel('Organization', { exact: true }).locator('option:checked'),
-  ).toHaveText('Sidebar workspace');
+  ).toHaveText('Sidebar workspace / owner');
   await page.getByRole('button', { name: 'Sign out', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Sign in', exact: true }).first()).toBeVisible();
   await page.getByRole('button', { name: 'Create account', exact: true }).first().click();

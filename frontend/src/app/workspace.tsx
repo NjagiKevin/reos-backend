@@ -3,6 +3,10 @@
 import { useRef, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 
 import Link from 'next/link';
+import LeaseAgreements from './lease-agreements';
+import { CollectionForm, CollectionHistory } from './collection-form';
+import { flushSync } from 'react-dom';
+import { ExpenseOptions, SignVoucher, VoucherSignature } from './voucher';
 import { EmailSettings, Delivery } from './tenant-email';
 import { useAccount, OrganizationSettings } from './account-shell';
 import { range, shift } from './period';
@@ -55,6 +59,7 @@ const nav = [
   ['overview', 'Overview', LayoutDashboard],
   ['properties', 'Properties', Building2],
   ['tenants', 'Tenants & leases', Users],
+  ['leases', 'Lease agreements', FileText],
   ['invoices', 'Invoices', Receipt],
   ['billing', 'Rent billing', CalendarClock],
   ['payments', 'Payments', Wallet],
@@ -80,6 +85,7 @@ const labels: Record<string, string> = {
   payment: 'Record payment',
   supplier: 'Add supplier',
   voucher: 'New voucher',
+  review: 'Sign payment voucher',
   settle: 'Record voucher payment',
   expense: 'Record expense',
   maintenance: 'New maintenance request',
@@ -95,7 +101,17 @@ export default function Workspace() {
     .map((n) => n[0])
     .join('')
     .toUpperCase();
-  const writable = account.organization.role !== 'viewer';
+  const role = account.organization.role;
+  const leaseAccess = ['owner', 'admin', 'editor'].includes(role);
+  const writable = !['viewer', 'landlord'].includes(role);
+  const canWrite = (action: string) =>
+    writable &&
+    (role === 'caretaker'
+      ? ['payment', 'maintenance', 'resolve'].includes(action)
+      : role === 'accountant'
+        ? ['payment', 'invoice', 'voucher', 'expense', 'supplier'].includes(action)
+        : true);
+  const owner = account.organization.role === 'owner';
   const admin = ['owner', 'admin'].includes(account.organization.role);
   const pathname = usePathname();
   const section = pathname.split('/')[1] || 'overview';
@@ -112,6 +128,7 @@ export default function Workspace() {
     [modal, setModal] = useState(''),
     [supplier, setSupplier] = useState<Row | null>(null),
     [historyId, setHistoryId] = useState(''),
+    [signing, setSigning] = useState<Row | null>(null),
     [settling, setSettling] = useState<Row | null>(null),
     [voucherFilter, setVoucherFilter] = useState('All'),
     [detail, setDetail] = useState<Row | null>(null),
@@ -261,15 +278,17 @@ export default function Workspace() {
       await load();
       setModal('');
       setNotice(
-        result.mail === 'Failed'
-          ? 'Saved. Email failed. Retry from the record.'
-          : result.mail === 'Sent'
-            ? 'Saved and sent to the tenant'
-            : result.mail === 'Pending'
-              ? 'Saved. Email pending.'
-              : payload.mode === 'draft'
-                ? 'Draft saved without sending'
-                : 'Saved to your workspace',
+        payload.method === 'Cheque'
+          ? 'Cheque received. Awaiting deposit.'
+          : result.mail === 'Failed'
+            ? 'Saved. Email failed. Retry from the record.'
+            : result.mail === 'Sent'
+              ? 'Saved and sent to the tenant'
+              : result.mail === 'Pending'
+                ? 'Saved. Email pending.'
+                : payload.mode === 'draft'
+                  ? 'Draft saved without sending'
+                  : 'Saved to your workspace',
       );
       return true;
     } catch (e) {
@@ -284,6 +303,15 @@ export default function Workspace() {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.currentTarget));
     const mode = (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') || 'draft';
+    if (modal === 'payment') {
+      await command({
+        ...f,
+        action: 'payment',
+        documents: JSON.parse(String(f.documents)),
+        cheque: f.cheque ? JSON.parse(String(f.cheque)) : undefined,
+      });
+      return;
+    }
     await command({ action: modal, ...f, ...(modal === 'invoice' ? { mode } : {}) });
   }
 
@@ -309,6 +337,9 @@ export default function Workspace() {
   const { start, end: month, period, includes } = range(anchor, preset, custom);
   const periodPayments = payments.filter((p) => includes(p.date));
   const suppliers = data.suppliers.filter((r) => r.property_id === current.id);
+  const categories = [...data.expenses, ...data.vouchers, ...suppliers]
+    .filter((r) => r.property_id === current.id)
+    .map((r) => String(r.category));
   const vouchers: Row[] = data.vouchers
     .filter((v) => v.property_id === current.id)
     .map((v) => {
@@ -321,8 +352,11 @@ export default function Workspace() {
         reviewer: review?.reviewer || '',
         reviewed_at: review?.reviewed_at || '',
         note: review?.note || '',
+        signer: review?.signer || '',
+        signed_at: review?.signed_at || '',
+        ink: review?.ink || '',
         status:
-          v.status === 'Pending' && review
+          v.status === 'Pending' && review?.signer
             ? 'Approved'
             : review?.decision === 'Rejected'
               ? 'Rejected'
@@ -347,6 +381,10 @@ export default function Workspace() {
         reference: v?.reference || '',
       } as Row;
     });
+  function printVoucher(v: Row) {
+    flushSync(() => setDetail({ ...v, kind: 'Voucher' }));
+    window.print();
+  }
   async function voucherFile(v: Row) {
     try {
       const { voucherPdf } = await import('./report-download');
@@ -364,7 +402,8 @@ export default function Workspace() {
     balance = (i: Row) => Number(i.amount) - paid(i);
   const open = invoices.filter((i) => balance(i) > 0);
   const occupied = units.filter((u) => u.status === 'Occupied').length;
-  const occupancy = units.length ? Math.round((occupied / units.length) * 1000) / 10 : 0;
+  const lettable = units.filter((u) => u.status !== 'Non-lettable').length;
+  const occupancy = lettable ? Math.round((occupied / lettable) * 1000) / 10 : 0;
   const find = (table: string, id: unknown, field = 'name') =>
     String(data[table].find((r) => r.id === id)?.[field] || '—');
   const matching = (rows: Row[]) =>
@@ -378,6 +417,10 @@ export default function Workspace() {
     properties: [
       'Spaces with a bigger picture.',
       'Manage your properties and the units within them.',
+    ],
+    leases: [
+      'Lease agreements',
+      'Prepare an agreement, print it for signature and file the signed copy.',
     ],
     tenants: [
       'Good relationships start here.',
@@ -398,7 +441,7 @@ export default function Workspace() {
     billing: ['Rent billing', 'Schedule monthly rent and follow up on unpaid balances.'],
     vouchers: [
       'Payment vouchers',
-      'Prepare supplier payments and track what has been paid. Only paid vouchers count as expenses.',
+      'Only the organization owner can sign and approve vouchers. Paid vouchers count as expenses.',
     ],
     expenses: [
       'Know where every dollar goes.',
@@ -487,7 +530,17 @@ export default function Workspace() {
       ['Operating expenses', expenses / 100],
       ['Net owner income', net / 100],
       [],
-      ['Expense', 'Description', 'Amount', 'Date', 'Voucher', 'Payee', 'Method', 'Reference'],
+      [
+        'Expense',
+        'Description',
+        'Amount',
+        'Date',
+        'Voucher',
+        'Payee',
+        'Method',
+        'Reference',
+        'Expense type',
+      ],
       ...costs.map((e) => [
         e.category,
         e.description,
@@ -497,6 +550,7 @@ export default function Workspace() {
         e.payee,
         e.method,
         e.reference,
+        e.expense_type || '',
       ]),
       [],
       ['Payment reference', 'Invoice', 'Method', 'Amount'],
@@ -581,13 +635,16 @@ export default function Workspace() {
       matching(
         units.map((u) => ({
           ...u,
-          tenant: tenants.find((t) => t.unit_id === u.id)?.name || 'Vacant',
+          tenant:
+            u.status === 'Non-lettable'
+              ? '—'
+              : tenants.find((t) => t.unit_id === u.id)?.name || 'Vacant',
         })),
       ).map((u) => [
         u.name,
         u.tenant,
         u.type,
-        money(Number(u.rent)),
+        u.status === 'Non-lettable' ? '—' : money(Number(u.rent)),
         badge(u.status),
         <button
           className="text-button"
@@ -626,9 +683,19 @@ export default function Workspace() {
         : {}),
       ...(review
         ? {
+            signer: review.signer || '',
+            signed_at: review.signed_at || '',
+            ink: review.ink || '',
+            reviewed_at: review.reviewed_at,
+            note: review.note,
             decision: review.decision,
             reviewer: review.reviewer,
-            status: row.status === 'Pending' ? review.decision : row.status,
+            status:
+              review.decision === 'Rejected'
+                ? 'Rejected'
+                : row.status === 'Pending' && review.signer
+                  ? 'Approved'
+                  : row.status,
           }
         : {}),
     });
@@ -645,7 +712,7 @@ export default function Workspace() {
         ['Rental income', money(income), `${periodPayments.length} payments received`],
         ['Operating expenses', money(expenses), `${costs.length} expenses recorded`],
         ['Net owner income', money(net), `After ${Number(current.fee) / 100}% fee & expenses`],
-        ['Occupancy', `${occupancy}%`, `${occupied} of ${units.length} units occupied`],
+        ['Occupancy', `${occupancy}%`, `${occupied} of ${lettable} lettable units occupied`],
       ].map((m, i) => {
         const Icon = [Banknote, Wallet, Landmark, DoorOpen][i];
         return (
@@ -718,7 +785,7 @@ export default function Workspace() {
             >
               {account.organizations.map((o) => (
                 <option key={o.id} value={o.id}>
-                  {o.name}
+                  {o.name} / {o.role}
                 </option>
               ))}
             </select>
@@ -739,34 +806,36 @@ export default function Workspace() {
           <span>New organization</span>
         </button>
         <nav>
-          {nav.map(([key, label, Icon]) => (
-            <Fragment key={key}>
-              {['overview', 'invoices', 'maintenance', 'reports'].includes(key) && (
-                <div className="nav-label">
-                  {
+          {nav
+            .filter(([key]) => key !== 'leases' || leaseAccess)
+            .map(([key, label, Icon]) => (
+              <Fragment key={key}>
+                {['overview', 'invoices', 'maintenance', 'reports'].includes(key) && (
+                  <div className="nav-label">
                     {
-                      overview: 'Portfolio',
-                      invoices: 'Finance',
-                      maintenance: 'Operations',
-                      reports: 'Workspace',
-                    }[key as 'overview' | 'invoices' | 'maintenance' | 'reports']
-                  }
-                </div>
-              )}
-              <Link
-                title={label}
-                aria-label={label}
-                onClick={() => setMobile(false)}
-                href={key === 'overview' ? '/' : `/${key}`}
-                className={section === key ? 'active' : ''}
-              >
-                <Icon size={18} />
-                <span>{label}</span>
-                {key === 'vouchers' && pending.length > 0 && <em>{pending.length}</em>}
-                {key === 'invoices' && open.length > 0 && <em>{open.length}</em>}
-              </Link>
-            </Fragment>
-          ))}
+                      {
+                        overview: 'Portfolio',
+                        invoices: 'Finance',
+                        maintenance: 'Operations',
+                        reports: 'Workspace',
+                      }[key as 'overview' | 'invoices' | 'maintenance' | 'reports']
+                    }
+                  </div>
+                )}
+                <Link
+                  title={label}
+                  aria-label={label}
+                  onClick={() => setMobile(false)}
+                  href={key === 'overview' ? '/' : `/${key}`}
+                  className={section === key ? 'active' : ''}
+                >
+                  <Icon size={18} />
+                  <span>{label}</span>
+                  {key === 'vouchers' && pending.length > 0 && <em>{pending.length}</em>}
+                  {key === 'invoices' && open.length > 0 && <em>{open.length}</em>}
+                </Link>
+              </Fragment>
+            ))}
         </nav>
         <div className="sidebar-bottom">
           <div className="profile">
@@ -807,7 +876,8 @@ export default function Workspace() {
             property={current.id}
             open={!!modal || !!detail}
             alerts={alerts}
-            writable={writable}
+            writable={writable && (!!current.id || canWrite('property'))}
+            canWrite={canWrite}
             initials={initials}
             onCreate={createRecord}
             onSelect={inspectRecord}
@@ -856,7 +926,7 @@ export default function Workspace() {
                   <City />
                 ) : action[section] &&
                   (current.id || section === 'properties' || section === 'crm') &&
-                  writable &&
+                  canWrite(action[section]) &&
                   (section !== 'settings' || admin) ? (
                   <button
                     className="button dark"
@@ -869,7 +939,7 @@ export default function Workspace() {
                     <Plus size={15} />
                     {labels[action[section]]}
                   </button>
-                ) : current.id ? (
+                ) : current.id && section !== 'leases' ? (
                   <button
                     className="button dark"
                     disabled={exporting}
@@ -880,14 +950,16 @@ export default function Workspace() {
                   </button>
                 ) : null}
               </div>
-              {section === 'overview' && writable && (!current.id || !payments.length) && (
-                <Setup
-                  property={current}
-                  starting={starting}
-                  data={{ ...data, units, tenants, invoices, payments }}
-                  create={createRecord}
-                />
-              )}
+              {section === 'overview' &&
+                canWrite('property') &&
+                (!current.id || !payments.length) && (
+                  <Setup
+                    property={current}
+                    starting={starting}
+                    data={{ ...data, units, tenants, invoices, payments }}
+                    create={createRecord}
+                  />
+                )}
               {!current.id &&
                 !(section === 'overview' && writable) &&
                 section !== 'settings' &&
@@ -924,70 +996,79 @@ export default function Workspace() {
                     ))}
                   </select>
                 </div>
-                <div className="filter-group">
-                  <select
-                    aria-label="Reporting range"
-                    value={preset}
-                    onChange={(e) => setPreset(e.target.value)}
-                  >
-                    <option value="1">Single month</option>
-                    <option value="2">Last 2 months</option>
-                    <option value="3">Last 3 months</option>
-                    <option value="6">Last 6 months</option>
-                    <option value="12">Last 12 months</option>
-                    <option value="quarter">Calendar quarter</option>
-                    <option value="ytd">Year to date</option>
-                    <option value="year">Calendar year</option>
-                    <option value="custom">Custom range</option>
-                  </select>
-                </div>
-                {preset === 'custom' && (
-                  <label className="filter-group">
-                    From
-                    <input
-                      type="month"
-                      min="1900-01"
-                      max={anchor}
-                      value={start}
-                      onChange={(e) => {
-                        if (e.target.value && e.target.validity.valid) setCustom(e.target.value);
-                      }}
-                    />
-                  </label>
-                )}
-                <label className="filter-group">
-                  {preset === 'quarter' || preset === 'year'
-                    ? 'Containing'
-                    : preset === '1'
-                      ? 'Month'
-                      : 'Through'}
-                  <input
-                    aria-label="Reporting month"
-                    type="month"
-                    min="1900-01"
-                    max="2200-12"
-                    value={anchor}
-                    onChange={(e) => {
-                      if (e.target.value && e.target.validity.valid) setMonth(e.target.value);
-                    }}
-                  />
-                </label>
-                <strong className="period-label">{period}</strong>
-                {section === 'overview' && current.id && (
-                  <button
-                    className="button dark"
-                    disabled={exporting}
-                    onClick={() => download('xlsx')}
-                  >
-                    <Download size={15} />
-                    Download Excel
-                  </button>
-                )}
-                {!!current.id && (
-                  <button className="button" disabled={exporting} onClick={() => download('pdf')}>
-                    <FileText size={15} />
-                    Download PDF
-                  </button>
+                {section !== 'leases' && (
+                  <>
+                    <div className="filter-group">
+                      <select
+                        aria-label="Reporting range"
+                        value={preset}
+                        onChange={(e) => setPreset(e.target.value)}
+                      >
+                        <option value="1">Single month</option>
+                        <option value="2">Last 2 months</option>
+                        <option value="3">Last 3 months</option>
+                        <option value="6">Last 6 months</option>
+                        <option value="12">Last 12 months</option>
+                        <option value="quarter">Calendar quarter</option>
+                        <option value="ytd">Year to date</option>
+                        <option value="year">Calendar year</option>
+                        <option value="custom">Custom range</option>
+                      </select>
+                    </div>
+                    {preset === 'custom' && (
+                      <label className="filter-group">
+                        From
+                        <input
+                          type="month"
+                          min="1900-01"
+                          max={anchor}
+                          value={start}
+                          onChange={(e) => {
+                            if (e.target.value && e.target.validity.valid)
+                              setCustom(e.target.value);
+                          }}
+                        />
+                      </label>
+                    )}
+                    <label className="filter-group">
+                      {preset === 'quarter' || preset === 'year'
+                        ? 'Containing'
+                        : preset === '1'
+                          ? 'Month'
+                          : 'Through'}
+                      <input
+                        aria-label="Reporting month"
+                        type="month"
+                        min="1900-01"
+                        max="2200-12"
+                        value={anchor}
+                        onChange={(e) => {
+                          if (e.target.value && e.target.validity.valid) setMonth(e.target.value);
+                        }}
+                      />
+                    </label>
+                    <strong className="period-label">{period}</strong>
+                    {section === 'overview' && current.id && (
+                      <button
+                        className="button dark"
+                        disabled={exporting}
+                        onClick={() => download('xlsx')}
+                      >
+                        <Download size={15} />
+                        Download Excel
+                      </button>
+                    )}
+                    {!!current.id && (
+                      <button
+                        className="button"
+                        disabled={exporting}
+                        onClick={() => download('pdf')}
+                      >
+                        <FileText size={15} />
+                        Download PDF
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
               {error && !modal && (
@@ -995,7 +1076,8 @@ export default function Workspace() {
                   {error}
                 </div>
               )}
-              {section !== 'reports' &&
+              {section !== 'leases' &&
+                section !== 'reports' &&
                 section !== 'settings' &&
                 section !== 'crm' &&
                 !!current.id &&
@@ -1144,7 +1226,7 @@ export default function Workspace() {
                     <div className="panel-head">
                       <h2>Units at {String(current.name)}</h2>
                       <button
-                        disabled={!writable || !current.id}
+                        disabled={!canWrite('unit') || !current.id}
                         className="button"
                         onClick={() => setModal('unit')}
                       >
@@ -1314,6 +1396,32 @@ export default function Workspace() {
                   </div>
                 </section>
               )}
+              {section === 'leases' &&
+                (leaseAccess ? (
+                  <LeaseAgreements
+                    key={current.id}
+                    org={account.organization.id}
+                    tenants={tenants}
+                    leases={data.leases}
+                    copies={data.signed_leases}
+                    command={command}
+                    busy={busy}
+                  />
+                ) : (
+                  <p>Lease access required.</p>
+                ))}
+              {section === 'payments' && (
+                <CollectionHistory
+                  key={current.id}
+                  rows={data.collections
+                    .filter((c) => invoices.some((i) => i.id === c.invoice_id))
+                    .reverse()}
+                  org={account.organization.id}
+                  canReview={admin || role === 'accountant'}
+                  command={command}
+                  busy={busy}
+                />
+              )}
               {[
                 'tenants',
                 'invoices',
@@ -1393,7 +1501,7 @@ export default function Workspace() {
                           row={i}
                           logs={data.deliveries}
                           tenant={tenants.find((t) => t.id === i.tenant_id)}
-                          writable={writable}
+                          writable={canWrite('invoice')}
                           busy={busy}
                           command={command}
                           draft={!!i.draft}
@@ -1420,7 +1528,10 @@ export default function Workspace() {
                     table(
                       ['REFERENCE', 'INVOICE', 'METHOD', 'RECEIVED', 'AMOUNT', 'RECEIPT'],
                       matching(periodPayments).map((p) => [
-                        p.reference,
+                        <span className="pv-stack">
+                          {p.reference}
+                          <small>{data.collections.find((c) => c.id === p.id)?.receipt}</small>
+                        </span>,
                         p.invoice_id,
                         badge(p.method),
                         p.date,
@@ -1432,7 +1543,7 @@ export default function Workspace() {
                           tenant={tenants.find(
                             (t) => t.id === invoices.find((i) => i.id === p.invoice_id)?.tenant_id,
                           )}
-                          writable={writable}
+                          writable={canWrite('invoice')}
                           busy={busy}
                           command={command}
                         />,
@@ -1452,12 +1563,17 @@ export default function Workspace() {
                               ),
                       ).map((v) => [
                         <span className="pv-stack">
-                          <b>{v.id}</b>
+                          <button
+                            className="text-button"
+                            onClick={() => setDetail({ ...v, kind: 'Voucher' })}
+                          >
+                            {v.id}
+                          </button>
                           {v.paid_on || v.date}
                         </span>,
                         <span className="pv-stack">
                           <b>{v.payee}</b>
-                          {v.category} / {v.description}
+                          {v.category} {v.expense_type && '/ ' + v.expense_type} / {v.description}
                         </span>,
                         money(Number(v.amount)),
                         <span className="pv-stack">
@@ -1468,50 +1584,50 @@ export default function Workspace() {
                               {v.decision} by {v.reviewer} {v.note}
                             </small>
                           )}
+                          {v.signer && <small>Signed by {v.signer}</small>}
+                          {v.status === 'Pending' && v.decision && (
+                            <small>Owner signature required</small>
+                          )}
                           {v.reference}
                         </span>,
                         <div className="pv-actions">
                           <button className="text-button" onClick={() => voucherFile(v)}>
                             Voucher PDF
                           </button>
-                          {admin && v.status === 'Pending' && (
+                          <button className="text-button" onClick={() => printVoucher(v)}>
+                            Print voucher
+                          </button>
+                          {owner && v.status === 'Pending' && (
                             <>
                               <button
                                 className="button dark"
                                 disabled={busy}
                                 onClick={() => {
-                                  if (
-                                    confirm(
-                                      'Approve ' +
-                                        v.id +
-                                        ' for ' +
-                                        v.payee +
-                                        ' (' +
-                                        money(Number(v.amount)) +
-                                        ')?',
-                                    )
-                                  )
-                                    command({ action: 'review', id: v.id, decision: 'Approved' });
+                                  setError('');
+                                  setSigning(v);
+                                  setModal('review');
                                 }}
                               >
                                 Approve
                               </button>
-                              <button
-                                className="text-button"
-                                disabled={busy}
-                                onClick={() => {
-                                  const note = prompt('Reason for rejecting ' + v.id);
-                                  if (note?.trim())
-                                    command({
-                                      action: 'review',
-                                      id: v.id,
-                                      decision: 'Rejected',
-                                      note,
-                                    });
-                                }}
-                              >
-                                Reject
-                              </button>
+                              {!v.decision && (
+                                <button
+                                  className="text-button"
+                                  disabled={busy}
+                                  onClick={() => {
+                                    const note = prompt('Reason for rejecting ' + v.id);
+                                    if (note?.trim())
+                                      command({
+                                        action: 'review',
+                                        id: v.id,
+                                        decision: 'Rejected',
+                                        note,
+                                      });
+                                  }}
+                                >
+                                  Reject
+                                </button>
+                              )}
                             </>
                           )}
                           {admin && (v.status === 'Pending' || v.status === 'Approved') && (
@@ -1554,9 +1670,10 @@ export default function Workspace() {
                     )}
                   {section === 'expenses' &&
                     table(
-                      ['CATEGORY', 'DESCRIPTION', 'DATE', 'AMOUNT', 'VOUCHER / PAYEE'],
+                      ['CATEGORY', 'TYPE', 'DESCRIPTION', 'DATE', 'AMOUNT', 'VOUCHER / PAYEE'],
                       matching(costs).map((e) => [
                         e.category,
+                        e.expense_type || '-',
                         e.description,
                         e.date,
                         money(Number(e.amount)),
@@ -1585,7 +1702,7 @@ export default function Workspace() {
                         badge(m.status),
                         <select
                           aria-label={`Status for ${m.title}`}
-                          disabled={busy || !writable}
+                          disabled={busy || !canWrite('resolve')}
                           value={String(m.status)}
                           onChange={(e) =>
                             command({ action: 'resolve', id: m.id, status: e.target.value })
@@ -1607,7 +1724,7 @@ export default function Workspace() {
                         l.interest,
                         <select
                           aria-label={`Stage for ${l.name}`}
-                          disabled={busy || !writable}
+                          disabled={busy || !canWrite('lead')}
                           value={String(l.status)}
                           onChange={(e) =>
                             command({ action: 'lead-status', id: l.id, status: e.target.value })
@@ -1625,7 +1742,7 @@ export default function Workspace() {
               {section === 'reports' && !!current.id && report}
               {section === 'settings' && (
                 <>
-                  <OrganizationSettings />
+                  <OrganizationSettings properties={data.properties} />
                   {admin && (
                     <EmailSettings
                       settings={data.mail_settings[0]}
@@ -1686,7 +1803,12 @@ export default function Workspace() {
 
       {modal && (
         <div className="modal-backdrop">
-          <section className="modal" role="dialog" aria-modal="true" aria-label={labels[modal]}>
+          <section
+            className={modal === 'payment' ? 'modal collection-modal' : 'modal'}
+            role="dialog"
+            aria-modal="true"
+            aria-label={labels[modal]}
+          >
             <button
               className="close"
               aria-label="Close dialog"
@@ -1710,19 +1832,13 @@ export default function Workspace() {
                   <Field name="address" label="Address" />
                 </>
               )}
-              {modal === 'unit' && (
-                <>
-                  <Field name="name" label="Unit number / name" />
-                  <Select
-                    name="type"
-                    label="Unit type"
-                    options={['Studio', 'One bedroom', 'Two bedroom', 'Three bedroom'].map((s) => [
-                      s,
-                      s,
-                    ])}
-                  />
-                  <Field name="rent" label="Monthly rent (USD)" type="number" />
-                </>
+              {modal === 'unit' && <UnitFields />}
+              {modal === 'review' && signing && (
+                <SignVoucher
+                  voucher={signing}
+                  name={account.user.name}
+                  amount={money(Number(signing.amount))}
+                />
               )}
               {modal === 'tenant' && (
                 <>
@@ -1755,24 +1871,18 @@ export default function Workspace() {
                 </>
               )}
               {modal === 'payment' && (
-                <>
-                  <Select
-                    name="invoice_id"
-                    label="Outstanding invoice"
-                    options={open.map((i) => [
-                      i.id,
-                      `${i.id} · ${find('tenants', i.tenant_id)} · ${money(balance(i))}`,
-                    ])}
-                  />
-                  <Field name="amount" label="Amount (USD)" type="number" />
-                  <Select
-                    name="method"
-                    label="Payment method"
-                    options={['Cash', 'Bank transfer', 'Mobile money'].map((s) => [s, s])}
-                  />
-                  <Field name="date" label="Receipt date" type="date" value={today()} />
-                  <Field name="reference" label="Payment reference" />
-                </>
+                <CollectionForm
+                  invoices={open.map((i) => {
+                    const tenant = find('tenants', i.tenant_id);
+                    const unit = find('units', tenants.find((t) => t.id === i.tenant_id)?.unit_id);
+                    return {
+                      id: i.id,
+                      tenant,
+                      unit,
+                      label: [i.id, tenant, unit, money(balance(i))].join(' / '),
+                    };
+                  })}
+                />
               )}
               {modal === 'settle' && settling && (
                 <>
@@ -1859,11 +1969,10 @@ export default function Workspace() {
                   ) : (
                     <Field name="payee" label="Payee or supplier" />
                   )}
-                  <Field
+                  <ExpenseOptions
                     key={supplier?.id || 'new'}
-                    name="category"
-                    label="Expense category"
-                    value={String(supplier?.category || '')}
+                    initial={String(supplier?.category || '')}
+                    categories={categories}
                   />
                   <Field name="description" label="Payment purpose" />
                   <Field name="amount" type="number" label="Amount (USD)" />
@@ -1872,7 +1981,7 @@ export default function Workspace() {
               )}
               {modal === 'expense' && (
                 <>
-                  <Field name="category" label="Category" />
+                  <ExpenseOptions categories={categories} />
                   <Field name="description" label="Description" />
                   <Field name="amount" label="Amount (USD)" type="number" />
                   <Field name="date" label="Expense date" type="date" value={today()} />
@@ -1922,7 +2031,10 @@ export default function Workspace() {
                 </p>
               )}
               {modal === 'payment' && !!data.mail_settings[0]?.receipts && (
-                <p>A PDF receipt will be emailed to the tenant.</p>
+                <p>
+                  A PDF receipt will be emailed when the payment is posted. Cheques must clear
+                  first.
+                </p>
               )}
               <div className="form-actions">
                 <button type="button" className="button" onClick={() => setModal('')}>
@@ -1940,11 +2052,15 @@ export default function Workspace() {
                 )}
                 <button className="button dark" disabled={busy} value="send">
                   {busy ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}
-                  {modal === 'invoice'
-                    ? 'Save & Send'
-                    : modal === 'settle'
-                      ? 'Confirm payment'
-                      : 'Save ' + (modal === 'tenant' ? 'tenant & lease' : modal)}
+                  {modal === 'payment'
+                    ? 'Confirm payment'
+                    : modal === 'invoice'
+                      ? 'Save & Send'
+                      : modal === 'review'
+                        ? 'Sign and approve'
+                        : modal === 'settle'
+                          ? 'Confirm payment'
+                          : 'Save ' + (modal === 'tenant' ? 'tenant & lease' : modal)}
                 </button>
               </div>
             </form>
@@ -1955,7 +2071,7 @@ export default function Workspace() {
       {detail && (
         <div className="modal-backdrop">
           <section
-            className="modal"
+            className={detail.kind === 'Voucher' ? 'modal pv-document' : 'modal'}
             role="dialog"
             aria-modal="true"
             aria-label={`${detail.kind} details`}
@@ -1964,13 +2080,18 @@ export default function Workspace() {
               <X size={20} />
             </button>
             <div className="eyebrow">
-              {String(detail.kind)} / {String(current.name)}
+              {detail.kind === 'Voucher'
+                ? account.organization.name + ' / Payment voucher'
+                : String(detail.kind)}{' '}
+              / {String(current.name)}
             </div>
             <h2>{String(detail.name || detail.id)}</h2>
             {Object.entries(detail)
               .filter(
                 ([k, v]) =>
                   v != null &&
+                  v !== '' &&
+                  !(k === 'rent' && detail.status === 'Non-lettable') &&
                   ![
                     'draft',
                     'kind',
@@ -1980,6 +2101,10 @@ export default function Workspace() {
                     'prepared_id',
                     'closed_id',
                     'expense_id',
+                    'ink',
+                    'signer',
+                    'signed_at',
+                    'supplier_id',
                   ].includes(k),
               )
               .map(([k, v]) => (
@@ -1998,10 +2123,27 @@ export default function Workspace() {
                   </strong>
                 </div>
               ))}
+            {detail.kind === 'Tenant' && leaseAccess && (
+              <Link
+                className="button dark"
+                href={'/leases?tenant=' + detail.id}
+                onClick={() => setDetail(null)}
+              >
+                Lease agreements
+              </Link>
+            )}
             {detail.kind === 'Voucher' && (
-              <button className="button dark" onClick={() => voucherFile(detail)}>
-                Voucher PDF
-              </button>
+              <>
+                <VoucherSignature voucher={detail} />
+                <div className="pv-print-actions">
+                  <button className="button dark" onClick={() => window.print()}>
+                    Print voucher
+                  </button>
+                  <button className="button" onClick={() => voucherFile(detail)}>
+                    Voucher PDF
+                  </button>
+                </div>
+              </>
             )}
             {detail.kind === 'Invoice' && (
               <button
@@ -2023,6 +2165,38 @@ export default function Workspace() {
           <Check size={16} />
           {notice}
         </div>
+      )}
+    </>
+  );
+}
+
+function UnitFields() {
+  const [off, setOff] = useState(false);
+  return (
+    <>
+      <Field name="name" label="Unit number / name" />
+      <Select
+        name="type"
+        label="Unit type"
+        options={['Studio', 'One bedroom', 'Two bedroom', 'Three bedroom', 'Other'].map((s) => [
+          s,
+          s,
+        ])}
+      />
+      <label className="pv-unit-toggle">
+        <input
+          name="non_lettable"
+          type="checkbox"
+          value="yes"
+          checked={off}
+          onChange={(e) => setOff(e.target.checked)}
+        />
+        Non-lettable unit
+      </label>
+      {off ? (
+        <p>This unit has no rent and cannot be assigned to a tenant.</p>
+      ) : (
+        <Field name="rent" label="Monthly rent (USD)" type="number" />
       )}
     </>
   );
