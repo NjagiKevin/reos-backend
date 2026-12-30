@@ -1,6 +1,6 @@
 import { sendMail } from './mail';
 import { randomInt } from 'node:crypto';
-import { connectStorage } from './storage';
+import { connectStorage, StorageConfigError } from './storage';
 import type { Client } from '@libsql/client';
 import { randomUUID, randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
@@ -17,10 +17,16 @@ export class HttpError extends Error {
 export async function identity() {
   globalAuth.identity ??= connectStorage('identity.db');
   const db = globalAuth.identity;
-  globalAuth.identityReady ??= db.executeMultiple(
-    `CREATE TABLE IF NOT EXISTS challenges(email TEXT PRIMARY KEY,challenge TEXT,digest TEXT,expires INTEGER,tries INTEGER,sent INTEGER);
+  globalAuth.identityReady ??= db
+    .executeMultiple(
+      `CREATE TABLE IF NOT EXISTS challenges(email TEXT PRIMARY KEY,challenge TEXT,digest TEXT,expires INTEGER,tries INTEGER,sent INTEGER);
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT UNIQUE NOT NULL,password TEXT NOT NULL);CREATE TABLE IF NOT EXISTS organizations(id TEXT PRIMARY KEY,name TEXT NOT NULL,database_file TEXT UNIQUE NOT NULL);CREATE TABLE IF NOT EXISTS memberships(user_id TEXT NOT NULL REFERENCES users(id),organization_id TEXT NOT NULL REFERENCES organizations(id),role TEXT NOT NULL CHECK(role IN ('owner','admin','editor','viewer')),PRIMARY KEY(user_id,organization_id));CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),expires INTEGER NOT NULL);CREATE TABLE IF NOT EXISTS login_attempts(email TEXT PRIMARY KEY,attempts INTEGER NOT NULL,reset INTEGER NOT NULL);`,
-  );
+    )
+    .catch((error) => {
+      // A temporary outage must not poison subsequent requests on a warm instance.
+      globalAuth.identityReady = undefined;
+      throw error;
+    });
   await globalAuth.identityReady;
   return db;
 }
@@ -160,7 +166,11 @@ export async function authAction(req: NextRequest) {
     ).rows[0];
     if (attempt && Number(attempt.reset) > Date.now() && Number(attempt.attempts) >= 10)
       throw new HttpError(429, 'Too many attempts. Try again in 15 minutes.');
-    let id: string;
+    const token = randomBytes(32).toString('hex');
+    const session = (id: string) => ({
+      sql: 'INSERT INTO sessions (token,user_id,expires) VALUES (?,?,?)',
+      args: [hash(token), id, Date.now() + 86400000],
+    });
     if (body.action === 'signup') {
       const name = z.string().trim().min(1).max(100).parse(body.name);
       const orgName = z.string().trim().min(1).max(100).parse(body.organization);
@@ -192,33 +202,35 @@ export async function authAction(req: NextRequest) {
         (await challengeEmail(db, c.email, 'signup', body));
       if (pending) return pending;
       const encoded = passwordHash(c.password);
-      const tx = await db.transaction('write');
+      const id = randomUUID();
+      const org = randomUUID();
+      // Commit signup and the initial session together in one Turso request.
       try {
+        await db.batch(
+          [
+            {
+              sql: 'INSERT INTO users (id,name,email,password) VALUES (?,?,?,?)',
+              args: [id, name, c.email, encoded],
+            },
+            {
+              sql: 'INSERT INTO organizations (id,name,database_file) VALUES (?,?,?)',
+              args: [org, orgName, claim ? 'reos-demo.db' : `org-${org}.db`],
+            },
+            {
+              sql: 'INSERT INTO memberships (user_id,organization_id,role) VALUES (?,?,?)',
+              args: [id, org, 'owner'],
+            },
+            session(id),
+          ],
+          'write',
+        );
+      } catch (error) {
         if (
-          (await tx.execute({ sql: 'SELECT id FROM users WHERE email=?', args: [c.email] })).rows
-            .length
+          error instanceof Error &&
+          error.message.includes('UNIQUE constraint failed: users.email')
         )
           throw new HttpError(400, 'Unable to create account with that email');
-        id = randomUUID();
-        const org = randomUUID();
-        await tx.execute({
-          sql: 'INSERT INTO users VALUES (?,?,?,?)',
-          args: [id, name, c.email, encoded],
-        });
-        await tx.execute({
-          sql: 'INSERT INTO organizations VALUES (?,?,?)',
-          args: [org, orgName, claim ? 'reos-demo.db' : `org-${org}.db`],
-        });
-        await tx.execute({
-          sql: 'INSERT INTO memberships VALUES (?,?,?)',
-          args: [id, org, 'owner'],
-        });
-        await tx.commit();
-      } catch (e) {
-        await tx.rollback();
-        throw e;
-      } finally {
-        tx.close();
+        throw error;
       }
     } else {
       await db.execute({
@@ -234,14 +246,14 @@ export async function authAction(req: NextRequest) {
         process.env.LANAI_OTP_ENABLED === 'true' &&
         (await challengeEmail(db, c.email, 'login', body));
       if (pending) return pending;
-      id = String(found.id);
-      await db.execute({ sql: 'DELETE FROM login_attempts WHERE email=?', args: [c.email] });
+      await db.batch(
+        [
+          { sql: 'DELETE FROM login_attempts WHERE email=?', args: [c.email] },
+          session(String(found.id)),
+        ],
+        'write',
+      );
     }
-    const token = randomBytes(32).toString('hex');
-    await db.execute({
-      sql: 'INSERT INTO sessions VALUES (?,?,?)',
-      args: [hash(token), id, Date.now() + 86400000],
-    });
     const res = NextResponse.json({ ok: true });
     res.cookies.set('reos_session', token, {
       httpOnly: true,
@@ -327,7 +339,30 @@ export async function authAction(req: NextRequest) {
   }
   throw new HttpError(400, 'Unknown action');
 }
-export function failure(e: unknown) {
+export function failure(e: unknown, operation = 'request') {
+  if (!(e instanceof HttpError || e instanceof z.ZodError)) {
+    const reference = randomUUID().slice(0, 8);
+    const code = e instanceof Error && 'code' in e ? String(e.code) : '';
+    const reason =
+      e instanceof StorageConfigError
+        ? 'DATABASE_CONFIGURATION'
+        : /^[A-Z_0-9]{2,48}$/.test(code)
+          ? code
+          : 'UNEXPECTED';
+    console.error('Lanai request failed', { operation, reference, reason });
+    if (operation === 'account' || operation === 'workspace') {
+      const message =
+        reason === 'DATABASE_CONFIGURATION'
+          ? 'The account database is not configured. Contact the administrator.'
+          : operation === 'workspace'
+            ? 'Signed in, but the workspace could not load. Refresh to try again.'
+            : 'Account service unavailable. Please try again shortly.';
+      return NextResponse.json(
+        { error: message + ' Reference ' + reference },
+        { status: 503, headers: { 'Cache-Control': 'no-store' } },
+      );
+    }
+  }
   return NextResponse.json(
     {
       error:

@@ -2,14 +2,23 @@ import { createClient, type Client } from '@libsql/client';
 import path from 'node:path';
 import { mkdirSync } from 'node:fs';
 const cache = globalThis as unknown as { reosShared?: Client };
+// Dashboard values can include quotes or a trailing newline when pasted from .env.
+function setting(value?: string) {
+  const raw = value?.trim() || '';
+  return raw.replace(/^(["'])(.*)\1$/, '$2').trim();
+}
+export class StorageConfigError extends Error {}
+
 export function sharedStorage() {
-  const url = process.env.TURSO_DATABASE_URL,
-    authToken = process.env.TURSO_AUTH_TOKEN;
+  const url = setting(process.env.TURSO_DATABASE_URL),
+    authToken = setting(process.env.TURSO_AUTH_TOKEN);
   if (url || authToken) {
-    if (!url?.startsWith('libsql://') || !authToken) throw Error('Incomplete Turso configuration');
+    if (!/^(libsql|https):\/\//.test(url) || !authToken)
+      throw new StorageConfigError('Incomplete Turso configuration');
     return (cache.reosShared ??= createClient({ url, authToken }));
   }
-  if (process.env.LANAI_TEST_MODE !== '1') throw Error('Turso configuration required');
+  if (process.env.LANAI_TEST_MODE !== '1')
+    throw new StorageConfigError('Turso configuration required');
   if (process.env.REOS_SINGLE_FILE)
     return (cache.reosShared ??= createClient({ url: process.env.REOS_SINGLE_FILE }));
 }

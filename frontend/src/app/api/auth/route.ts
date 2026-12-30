@@ -20,13 +20,13 @@ export async function GET(req: NextRequest) {
     }
     return NextResponse.json({ ...info, members }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (e) {
-    return failure(e);
+    return failure(e, 'account');
   }
 }
 export async function POST(req: NextRequest) {
   try {
     return await authAction(req);
   } catch (e) {
-    return failure(e);
+    return failure(e, 'account');
   }
 }

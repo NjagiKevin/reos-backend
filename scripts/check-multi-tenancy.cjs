@@ -59,6 +59,16 @@ const assert = require('assert/strict');
   };
   assert.equal((await a.get('/api/workspace')).status(), 401);
   const orgB = await signup(b, 'owner-b@example.com', 'Organization B');
+  const bootstrap = await b.get('/api/bootstrap');
+  assert.equal(bootstrap.status(), 200);
+  assert.equal((await bootstrap.json()).selected, orgB);
+  const duplicate = await a.post('/api/auth', { data: {
+    action: 'signup', name: 'Duplicate', organization: 'Duplicate',
+    email: 'owner-b@example.com', password,
+  }});
+  assert.equal(duplicate.status(), 400);
+  assert.equal((await a.get('/api/auth')).status(), 401);
+  console.log('PASS signup, initial session, workspace bootstrap and duplicate rejection');
   assert.equal(
     (
       await a.post('/api/auth', {

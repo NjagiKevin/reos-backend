@@ -18,6 +18,6 @@ export async function GET(req: NextRequest) {
       { headers: { 'Cache-Control': 'private, no-store' } },
     );
   } catch (error) {
-    return failure(error);
+    return failure(error, 'workspace');
   }
 }
