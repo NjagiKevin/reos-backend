@@ -157,8 +157,16 @@ async function challengeEmail(
 }
 export async function authAction(req: NextRequest) {
   checkOrigin(req);
-  const body = await req.json();
-  const db = await identity();
+  let body;
+  try {
+    body = await req.json();
+  } catch {
+    throw new HttpError(400, 'Invalid request body');
+  }
+  if (!body || typeof body !== 'object') throw new HttpError(400, 'Invalid request body');
+  const db = await identity().catch((error) => {
+    throw new AccountStorageError(error);
+  });
   if (body.action === 'signup' || body.action === 'login') {
     const c = credentials.parse(body);
     const attempt = (
@@ -339,9 +347,44 @@ export async function authAction(req: NextRequest) {
   }
   throw new HttpError(400, 'Unknown action');
 }
+class AccountStorageError extends Error {
+  constructor(cause: unknown) {
+    super('Account database initialization failed', { cause });
+  }
+}
+
+// Some fetch and header errors include credentials in the message. Only log
+// allowlisted categories, never the underlying message, stack or request body.
+function storageReason(error: unknown) {
+  let reason = 'UNKNOWN';
+  for (let i = 0; i < 5 && error instanceof Error; i++, error = error.cause) {
+    if (error instanceof StorageConfigError) return 'CONFIG';
+    if ('status' in error) {
+      if (error.status === 401 || error.status === 403) return 'ACCESS';
+      if (error.status === 404) return 'ENDPOINT';
+      if (error.status === 429) return 'LIMIT';
+    }
+    if ('code' in error) {
+      const code = String(error.code);
+      if (['ENOTFOUND', 'EAI_AGAIN', 'ERR_INVALID_URL', 'URL_INVALID'].includes(code))
+        return 'ENDPOINT';
+      if (['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(code))
+        return 'NETWORK';
+      if (code.startsWith('SQLITE_')) return 'SQL';
+    }
+    if (/header value|ByteString|invalid character in header/i.test(error.message)) return 'HEADER';
+    if (/fetch failed/i.test(error.message)) reason = 'NETWORK';
+    else if (error instanceof TypeError && reason === 'UNKNOWN') reason = 'TYPE';
+  }
+  return reason;
+}
+
 export function failure(e: unknown, operation = 'request') {
   if (!(e instanceof HttpError || e instanceof z.ZodError)) {
-    const reference = randomUUID().slice(0, 8);
+    const init = e instanceof AccountStorageError;
+    const category = storageReason(e);
+    const reference = (init ? 'DB-' + category + '-' : '') + randomUUID().slice(0, 8);
+    if (e instanceof AccountStorageError) e = e.cause;
     const code = e instanceof Error && 'code' in e ? String(e.code) : '';
     const reason =
       e instanceof StorageConfigError
@@ -349,7 +392,7 @@ export function failure(e: unknown, operation = 'request') {
         : /^[A-Z_0-9]{2,48}$/.test(code)
           ? code
           : 'UNEXPECTED';
-    console.error('Lanai request failed', { operation, reference, reason });
+    console.error('Lanai request failed', { operation, reference, reason, category });
     if (operation === 'account' || operation === 'workspace') {
       const message =
         reason === 'DATABASE_CONFIGURATION'
