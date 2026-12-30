@@ -1,0 +1,123 @@
+.tenant-mail h2,
+.tenant-mail .mail-check,
+.delivery button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.tenant-mail form {
+  display: grid;
+  grid-template-columns: 1.6fr 1fr;
+  gap: 28px;
+  margin-top: 22px;
+}
+.tenant-mail label {
+  display: grid;
+  gap: 7px;
+  font-weight: 600;
+  font-size: 13px;
+  margin: 14px 0;
+}
+.tenant-mail p,
+.delivery p {
+  font-size: 13px;
+  line-height: 1.5;
+  color: #516964;
+}
+.tenant-mail .mail-check input[type='checkbox'] {
+  width: 17px;
+  height: 17px;
+  accent-color: #11594b;
+}
+.tenant-mail .mail-check input[type='color'] {
+  width: 48px;
+  cursor: pointer;
+  padding: 2px;
+}
+.mail-days {
+  display: flex;
+  gap: 14px;
+}
+.mail-days input,
+.tenant-mail textarea {
+  width: 100%;
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid #ccdbd5;
+  border-radius: 9px;
+  font: inherit;
+}
+.tenant-mail aside {
+  padding: 20px;
+  background: #f1f6f3;
+  border-radius: 16px;
+  align-self: start;
+}
+.tenant-mail article {
+  background: white;
+  overflow: hidden;
+  margin: 15px 0;
+  border-radius: 12px;
+  box-shadow: 0 6px 18px #14362b12;
+  overflow-wrap: anywhere;
+}
+.tenant-mail article header,
+.tenant-mail article > div {
+  padding: 20px;
+}
+.tenant-mail article header,
+.tenant-mail article header h3 {
+  color: white;
+}
+.tenant-mail article h3 {
+  margin: 8px 0 0;
+  font-size: 20px;
+}
+.tenant-mail article p {
+  white-space: pre-wrap;
+}
+.tenant-mail article hr {
+  border: 0;
+  border-top: 1px solid #dfeae6;
+  margin: 18px 0;
+}
+.delivery {
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+.delivery summary {
+  cursor: pointer;
+  font-size: 12px;
+}
+.delivery summary span {
+  background: #e7f0fc;
+  color: #254e81;
+  padding: 3px 8px;
+  border-radius: 10px;
+  font-weight: 600;
+}
+.delivery summary [data-state='Delivered'] {
+  background: #ddf5e7;
+  color: #165a41;
+}
+.delivery summary [data-state='Failed'] {
+  background: #ffe8df;
+  color: #902b12;
+}
+.delivery p {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 240px;
+}
+.delivery button {
+  font-size: 12px;
+}
+@media (max-width: 850px) {
+  .tenant-mail form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .form-actions {
+    flex-wrap: wrap;
+  }
+}

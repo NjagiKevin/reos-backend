@@ -32,12 +32,21 @@ async function check() {
     assert.ok(ns);
     await db.batch(
       [
-        `UPDATE ${ns}tenants SET start=date('now','start of month','-2 months')`,
-        `UPDATE ${ns}billing SET enabled=1,last_run=date('now','start of month','-2 months')`,
+        `UPDATE ${ns}tenants SET start=date('now','start of month','-2 months'),end=date('now','start of month','+1 month','-1 day')`,
+        `UPDATE ${ns}mail_settings SET before_days=3,after_days=3`,
+        `INSERT INTO ${ns}tenants VALUES('test-notices','Tenant','notices@example.com','',NULL,'2020-01-01','2099-01-01')`,
+        `INSERT INTO ${ns}units SELECT 'notice-unit',id,'Test','Studio',0,'Occupied' FROM ${ns}properties LIMIT 1`,
+        `UPDATE ${ns}tenants SET unit_id='notice-unit' WHERE id='test-notices'`,
+        ...['before','after','paid','duplicate'].map(kind=>`INSERT INTO ${ns}invoices VALUES('${kind}','test-notices',1500,date('now','${kind==='before'?'+':'-'}3 days'),'Test charge')`),
+        `INSERT INTO ${ns}payments VALUES('test-paid','paid',1500,'Cash',date('now'),'Paid')`,
+        `INSERT INTO ${ns}deliveries(id,invoice_id,kind,recipient,dedupe,status) VALUES('prior','duplicate','Reminder','notices@example.com','duplicate/after','Sent')`,
+        `UPDATE ${ns}billing SET enabled=1,starts=strftime('%Y-%m','now','start of month','-2 months'),last_run=date('now','start of month','-2 months')`,
       ],
       'write',
     );
     assert.equal((await db.execute('SELECT * FROM ' + ns + 'rent_runs')).rows.length, 1);
+    const initial=(await db.execute('SELECT * FROM '+ns+'invoices')).rows.length;
+    const secret = require('node:crypto').randomUUID();
     server = spawn(
       process.execPath,
       ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', '3004'],
@@ -46,6 +55,7 @@ async function check() {
         windowsHide: true,
         env: {
           ...process.env,
+          CRON_SECRET: secret,
           REOS_DATA_DIR: dir,
           REOS_SINGLE_FILE: url,
           TURSO_DATABASE_URL: '',
@@ -61,8 +71,42 @@ async function check() {
       const runs = (await db.execute('SELECT period FROM ' + ns + 'rent_runs')).rows;
       if (runs.length === 3) {
         assert.equal(new Set(runs.map((r) => r.period)).size, 3);
-        assert.equal((await db.execute('SELECT * FROM ' + ns + 'invoices')).rows.length, 3);
+        assert.equal((await db.execute('SELECT * FROM ' + ns + 'invoices')).rows.length, initial+2);
+        const mailbox=path.join(dir,'mailbox.jsonl');
+        if(!fs.existsSync(mailbox))continue;
+        const notices=fs.readFileSync(mailbox,'utf8').trim().split('\n').map(line=>JSON.parse(line)).filter(m=>m.to==='notices@example.com');
+        if(notices.length<2)continue;
+        assert.equal(notices.length,2);
+        for(const id of ['before','after'])assert.ok(notices.some(m=>m.text.includes('Invoice: '+id)));
+        console.log('PASS reminder timing, paid invoice exclusion and duplicate suppression');
         console.log('PASS startup created two missed invoices and preserved the existing month');
+        const url = 'http://127.0.0.1:3004/api/cron/billing';
+        assert.equal((await fetch(url)).status, 401);
+        const tick = async () => assert.equal((await fetch(url, {
+          headers: { Authorization: 'Bearer ' + secret },
+        })).status, 200);
+        // Simulate the next eligible monthly due date and then its arrival.
+        const due = new Date(Date.now() + 86400000);
+        if (due.getUTCDate() > 28) due.setUTCMonth(due.getUTCMonth() + 1, 1);
+        const lead = Math.round((due - Date.now()) / 86400000);
+        await db.batch([
+          `INSERT INTO ${ns}properties VALUES('auto','Automation','Test','USD',0)`,
+          `INSERT INTO ${ns}units VALUES('auto-unit','auto','Unit','Studio',5000,'Occupied')`,
+          `INSERT INTO ${ns}tenants VALUES('auto-tenant','Test','auto@example.com','','auto-unit',date('now'),'2099-01-01')`,
+          `INSERT INTO ${ns}billing VALUES('auto',1,${due.getUTCDate()},strftime('%Y-%m','now'),NULL)`,
+          `UPDATE ${ns}mail_settings SET scheduled=1,before_days=${lead}`,
+        ], 'write');
+        const messages = () => fs.readFileSync(mailbox,'utf8').trim().split('\n')
+          .map(line => JSON.parse(line)).filter(m => m.to === 'auto@example.com');
+        await tick();
+        assert.equal(messages().length, 1);
+        assert.match(messages()[0].subject, /Rent reminder/);
+        await db.execute(`UPDATE ${ns}invoices SET due=date('now') WHERE tenant_id='auto-tenant'`);
+        await tick();
+        await tick();
+        assert.equal(messages().length, 2);
+        assert.match(messages()[1].subject, /Invoice/);
+        console.log('PASS cron authorization, advance rent creation and one due-date invoice');
         return;
       }
     }

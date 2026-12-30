@@ -3,6 +3,7 @@
 import { useRef, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 
 import Link from 'next/link';
+import { EmailSettings, Delivery } from './tenant-email';
 import { useAccount, OrganizationSettings } from './account-shell';
 import { range, shift } from './period';
 import { LanaiLogo, WorkspaceSkeleton } from './brand';
@@ -259,7 +260,17 @@ export default function Workspace() {
       }
       await load();
       setModal('');
-      setNotice('Saved to your workspace');
+      setNotice(
+        result.mail === 'Failed'
+          ? 'Saved. Email failed. Retry from the record.'
+          : result.mail === 'Sent'
+            ? 'Saved and sent to the tenant'
+            : result.mail === 'Pending'
+              ? 'Saved. Email pending.'
+              : payload.mode === 'draft'
+                ? 'Draft saved without sending'
+                : 'Saved to your workspace',
+      );
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Unable to save');
@@ -272,7 +283,8 @@ export default function Workspace() {
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(e.currentTarget));
-    await command({ action: modal, ...f });
+    const mode = (e.nativeEvent as SubmitEvent).submitter?.getAttribute('value') || 'draft';
+    await command({ action: modal, ...f, ...(modal === 'invoice' ? { mode } : {}) });
   }
 
   if (!data)
@@ -291,6 +303,7 @@ export default function Workspace() {
     data.properties[0] || { id: '', name: 'No properties yet', address: '', fee: 1500 };
   const units = data.units.filter((u) => u.property_id === current.id);
   const tenants = data.tenants.filter((t) => units.some((u) => u.id === t.unit_id));
+  const drafts = data.drafts.filter((i) => tenants.some((t) => t.id === i.tenant_id));
   const invoices = data.invoices.filter((i) => tenants.some((t) => t.id === i.tenant_id));
   const payments = data.payments.filter((p) => invoices.some((i) => i.id === p.invoice_id));
   const { start, end: month, period, includes } = range(anchor, preset, custom);
@@ -1354,38 +1367,75 @@ export default function Workspace() {
 
                   {section === 'invoices' &&
                     table(
-                      ['INVOICE', 'TENANT', 'DUE DATE', 'AMOUNT', 'BALANCE', 'STATUS', ''],
+                      ['INVOICE', 'TENANT', 'DUE DATE', 'AMOUNT', 'BALANCE', 'STATUS', 'EMAIL', ''],
                       matching(
-                        invoices.map((i) => ({ ...i, tenant: find('tenants', i.tenant_id) })),
+                        [...drafts, ...invoices].map((i) => ({
+                          ...i,
+                          draft: drafts.includes(i) ? 1 : 0,
+                          tenant: find('tenants', i.tenant_id),
+                        })),
                       ).map((i) => [
                         i.id,
                         i.tenant,
                         i.due,
                         money(Number(i.amount)),
-                        money(balance(i)),
+                        i.draft ? '-' : money(balance(i)),
                         badge(
-                          balance(i) === 0 ? 'Paid' : paid(i) > 0 ? 'Part paid' : 'Outstanding',
+                          i.draft
+                            ? 'Draft'
+                            : balance(i) === 0
+                              ? 'Paid'
+                              : paid(i) > 0
+                                ? 'Part paid'
+                                : 'Outstanding',
                         ),
-                        <button
-                          className="text-button"
-                          onClick={() =>
-                            setDetail({ ...i, kind: 'Invoice', paid: paid(i), balance: balance(i) })
-                          }
-                        >
-                          View invoice ↗
-                        </button>,
+                        <Delivery
+                          row={i}
+                          logs={data.deliveries}
+                          tenant={tenants.find((t) => t.id === i.tenant_id)}
+                          writable={writable}
+                          busy={busy}
+                          command={command}
+                          draft={!!i.draft}
+                        />,
+                        !i.draft && (
+                          <button
+                            className="text-button"
+                            onClick={() =>
+                              setDetail({
+                                ...i,
+                                kind: 'Invoice',
+                                paid: paid(i),
+                                balance: balance(i),
+                              })
+                            }
+                          >
+                            View invoice ↗
+                          </button>
+                        ),
                       ]),
                     )}
 
                   {section === 'payments' &&
                     table(
-                      ['REFERENCE', 'INVOICE', 'METHOD', 'RECEIVED', 'AMOUNT'],
+                      ['REFERENCE', 'INVOICE', 'METHOD', 'RECEIVED', 'AMOUNT', 'RECEIPT'],
                       matching(periodPayments).map((p) => [
                         p.reference,
                         p.invoice_id,
                         badge(p.method),
                         p.date,
                         money(Number(p.amount)),
+                        <Delivery
+                          receipt
+                          row={p}
+                          logs={data.deliveries}
+                          tenant={tenants.find(
+                            (t) => t.id === invoices.find((i) => i.id === p.invoice_id)?.tenant_id,
+                          )}
+                          writable={writable}
+                          busy={busy}
+                          command={command}
+                        />,
                       ]),
                     )}
 
@@ -1576,6 +1626,14 @@ export default function Workspace() {
               {section === 'settings' && (
                 <>
                   <OrganizationSettings />
+                  {admin && (
+                    <EmailSettings
+                      settings={data.mail_settings[0]}
+                      busy={busy}
+                      command={command}
+                      organization={account.organization.name}
+                    />
+                  )}
                   <section className="panel statement">
                     <h2>Workspace configuration</h2>
                     <div className="setting-row">
@@ -1689,7 +1747,7 @@ export default function Workspace() {
                   <Select
                     name="tenant_id"
                     label="Tenant"
-                    options={tenants.map((t) => [t.id, String(t.name)])}
+                    options={tenants.map((t) => [t.id, t.name + ' / ' + t.email])}
                   />
                   <Field name="description" label="Description" value="Monthly rent" />
                   <Field name="amount" label="Amount (USD)" type="number" />
@@ -1857,15 +1915,36 @@ export default function Workspace() {
                   {error}
                 </div>
               )}
+              {modal === 'invoice' && (
+                <p>
+                  Drafts stay out of balances and reminders. Save &amp; Send emails the tenant a
+                  PDF.
+                </p>
+              )}
+              {modal === 'payment' && !!data.mail_settings[0]?.receipts && (
+                <p>A PDF receipt will be emailed to the tenant.</p>
+              )}
               <div className="form-actions">
                 <button type="button" className="button" onClick={() => setModal('')}>
                   Cancel
                 </button>
-                <button className="button dark" disabled={busy}>
+                {modal === 'invoice' && (
+                  <>
+                    <button className="button" disabled={busy} value="draft">
+                      Save as Draft
+                    </button>
+                    <button className="button" disabled={busy} value="save">
+                      Save only
+                    </button>
+                  </>
+                )}
+                <button className="button dark" disabled={busy} value="send">
                   {busy ? <LoaderCircle size={15} className="spin" /> : <Check size={15} />}
-                  {modal === 'settle'
-                    ? 'Confirm payment'
-                    : 'Save ' + (modal === 'tenant' ? 'tenant & lease' : modal)}
+                  {modal === 'invoice'
+                    ? 'Save & Send'
+                    : modal === 'settle'
+                      ? 'Confirm payment'
+                      : 'Save ' + (modal === 'tenant' ? 'tenant & lease' : modal)}
                 </button>
               </div>
             </form>
@@ -1893,6 +1972,7 @@ export default function Workspace() {
                 ([k, v]) =>
                   v != null &&
                   ![
+                    'draft',
                     'kind',
                     'id',
                     'name',

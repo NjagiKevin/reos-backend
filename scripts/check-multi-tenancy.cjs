@@ -204,6 +204,23 @@ const assert = require('assert/strict');
   assert.equal(result.invoices.length, 1);
   assert.equal(result.invoices[0].amount, 49500);
   assert.equal(result.rent_runs.length, 1);
+  const settings={action:'mail-settings',scheduled:false,receipts:true,accent:'#116644',instructions:'Use account 123',before_days:0,after_days:0};
+  assert.equal((await write(b,orgA,settings)).status(),403);
+  assert.equal((await write(b,orgB,settings)).status(),201);
+  const send={action:'send-invoice',id:result.invoices[0].id};
+  assert.equal((await write(a,orgA,send)).status(),404);
+  assert.equal((await (await write(b,orgB,send)).json()).mail,'Sent');
+  const invoiceMail=mailbox().at(-1);
+  assert.equal(invoiceMail.to,'test@example.com');
+  assert.match(invoiceMail.text,/Organization B/);
+  assert.match(invoiceMail.html,/Use account 123/);
+  assert.equal(Buffer.from(invoiceMail.attachments[0].content,'base64').subarray(0,4).toString(),'%PDF');
+  const receipt=await write(b,orgB,{action:'payment',invoice_id:send.id,amount:10,method:'Cash',reference:'test-receipt',date:month+'-01'});
+  assert.equal((await receipt.json()).mail,'Sent');
+  assert.match(mailbox().at(-1).text,/Balance due: USD 485.00/);
+  assert.match(mailbox().at(-1).text,/test-receipt/);
+  assert.equal((await (await read(a,orgA)).json()).deliveries.length,0);
+  console.log('PASS invoice attachment, organization branding, receipt balance and delivery isolation');
   const voucher = {
     action: 'voucher',
     property_id: 'watifa',
@@ -358,6 +375,30 @@ const assert = require('assert/strict');
   page.off('request', watch);
   await page.getByRole('button', { name: 'Pause' }).click();
   await expect(page.getByText('Schedule recurring invoices')).toBeVisible();
+  await page.goto(baseURL+'/settings');
+  await expect(page.getByLabel('Payment instructions')).toHaveValue('Use account 123');
+  await page.goto(baseURL+'/invoices');
+  const count=mailbox().length;
+  for (const label of ['Save as Draft','Save & Send']){
+    await page.getByRole('button',{name:'Create invoice',exact:true}).first().click({timeout:5000});
+    const dialog=page.getByRole('dialog');
+    await dialog.locator('[name=tenant_id]').selectOption(result.tenants[0].id);
+    await dialog.locator('[name=amount]').fill('30');
+    await dialog.getByRole('button',{name:label,exact:true}).click();
+    await expect(dialog).toHaveCount(0);
+    if(label==='Save as Draft'){
+      const state=await (await read(b,orgB)).json();
+      assert.equal(state.drafts.length,1);
+      assert.equal(state.invoices.length,1);
+      assert.equal(mailbox().length,count);
+    }
+  }
+  assert.equal(mailbox().length,count+1);
+  page.once('dialog',d=>d.accept());
+  await page.getByRole('button',{name:'Send invoice',exact:true}).first().click();
+  await expect(page.getByRole('button',{name:'Resend invoice',exact:true})).toHaveCount(3);
+  assert.equal(mailbox().length,count+2);
+  console.log('PASS draft isolation, Save & Send and issue draft');
   await page.getByRole('link', { name: 'Suppliers', exact: true }).click();
   await page.getByRole('button', { name: 'Add supplier' }).click();
   await page.getByLabel('Supplier name').fill('City security');

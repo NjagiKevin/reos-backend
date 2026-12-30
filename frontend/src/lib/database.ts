@@ -1,3 +1,4 @@
+import { mailSchema, enqueue, deliver, runMail } from './tenant-mail';
 import { connectStorage, sharedStorage } from './storage';
 import type { Client, Transaction } from '@libsql/client';
 import { randomUUID } from 'node:crypto';
@@ -58,7 +59,8 @@ CREATE TABLE IF NOT EXISTS ${ns}billing(id TEXT PRIMARY KEY REFERENCES ${ns}prop
 CREATE TABLE IF NOT EXISTS ${ns}rent_runs(id TEXT PRIMARY KEY REFERENCES ${ns}invoices(id),tenant_id TEXT NOT NULL REFERENCES ${ns}tenants(id),period TEXT NOT NULL,UNIQUE(tenant_id,period));
 CREATE TABLE IF NOT EXISTS ${ns}maintenance(id TEXT PRIMARY KEY,unit_id TEXT NOT NULL REFERENCES ${ns}units(id),title TEXT NOT NULL,priority TEXT NOT NULL,status TEXT NOT NULL,date TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ${ns}leads(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL,interest TEXT NOT NULL,status TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS ${ns}activity(id TEXT PRIMARY KEY,message TEXT NOT NULL,date TEXT NOT NULL);`;
+CREATE TABLE IF NOT EXISTS ${ns}activity(id TEXT PRIMARY KEY,message TEXT NOT NULL,date TEXT NOT NULL);
+${mailSchema(ns)}`;
 async function init() {
   const db = client();
   const ns = prefix();
@@ -214,10 +216,17 @@ export async function snapshot() {
     'maintenance',
     'leads',
     'activity',
+    'drafts',
+    'mail_settings',
+    'deliveries',
   ];
   // Read the complete tenant snapshot in one Turso round trip.
   const results = await db.batch(
-    names.map((name) => `SELECT * FROM ${ns}${name}`),
+    names.map((name) =>
+      name === 'deliveries'
+        ? `SELECT id,invoice_id,payment_id,kind,recipient,status,created FROM ${ns}deliveries ORDER BY rowid DESC`
+        : `SELECT * FROM ${ns}${name}`,
+    ),
     'read',
   );
   return Object.fromEntries(names.map((name, i) => [name, results[i].rows]));
@@ -256,7 +265,26 @@ const commands = z.discriminatedUnion('action', [
     start: date,
     end: date,
   }),
-  z.object({ action: z.literal('invoice'), tenant_id: text, amount, due: date, description: text }),
+  z.object({
+    action: z.literal('mail-settings'),
+    receipts: z.boolean(),
+    scheduled: z.boolean(),
+    before_days: z.number().int().min(0).max(30),
+    after_days: z.number().int().min(0).max(30),
+    instructions: z.string().trim().max(500),
+    accent: z.string().regex(/^#[a-f0-9]{6}$/i),
+  }),
+  z.object({ action: z.literal('send-invoice'), id: text }),
+  z.object({ action: z.literal('send-receipt'), id: text }),
+  z.object({ action: z.literal('discard-draft'), id: text }),
+  z.object({
+    action: z.literal('invoice'),
+    mode: z.enum(['draft', 'send', 'save']).default('save'),
+    tenant_id: text,
+    amount,
+    due: date,
+    description: text,
+  }),
   z.object({
     action: z.literal('payment'),
     invoice_id: text,
@@ -338,7 +366,7 @@ const commands = z.discriminatedUnion('action', [
 ]);
 export async function mutate(
   input: unknown,
-  actor: { userId: string; userName: string; role: string },
+  actor: { name: string; userId: string; userName: string; role: string },
 ) {
   const command = commands.parse(input);
   const db = await database();
@@ -346,6 +374,7 @@ export async function mutate(
   const tx = await db.transaction('write');
   const id =
     command.action === 'voucher' ? 'PV-' + randomUUID().slice(0, 8).toUpperCase() : randomUUID();
+  let delivery: string | undefined;
   let activity = `${command.action.replaceAll('-', ' ')} saved`;
   const cents = (n: number) => Math.round(n * 100);
   const exists = async (table: string, key: string) => {
@@ -415,10 +444,59 @@ export async function mutate(
         });
         break;
       }
+      case 'mail-settings':
+        if (!['admin', 'owner'].includes(actor.role))
+          throw new HttpError(403, 'Administrator required');
+        await tx.execute({
+          sql: `INSERT OR REPLACE INTO ${ns}mail_settings VALUES(1,?,?,?,?,?,?)`,
+          args: [
+            Number(command.receipts),
+            Number(command.scheduled),
+            command.before_days,
+            command.after_days,
+            command.instructions,
+            command.accent,
+          ],
+        });
+        // Recheck today's advance window without resetting the original billing month.
+        await tx.execute(
+          `UPDATE ${ns}billing SET last_run=date('now','-1 day') WHERE enabled=1 AND last_run=date('now')`,
+        );
+        break;
+      case 'discard-draft':
+        await exists('drafts', command.id);
+        await tx.execute({ sql: `DELETE FROM ${ns}drafts WHERE id=?`, args: [command.id] });
+        break;
+      case 'send-invoice': {
+        const draft = await tx.execute({
+          sql: `DELETE FROM ${ns}drafts WHERE id=? RETURNING *`,
+          args: [command.id],
+        });
+        if (draft.rows.length) {
+          const d = draft.rows[0];
+          await tx.execute({
+            sql: `INSERT INTO ${ns}invoices VALUES(?,?,?,?,?)`,
+            args: [d.id, d.tenant_id, d.amount, d.due, d.description],
+          });
+        }
+        delivery = await enqueue(tx, ns, command.id);
+        break;
+      }
+      case 'send-receipt': {
+        const payment = (
+          await tx.execute({
+            sql: `SELECT invoice_id FROM ${ns}payments WHERE id=?`,
+            args: [command.id],
+          })
+        ).rows[0];
+        if (!payment) throw new HttpError(404, 'Payment not found');
+        delivery = await enqueue(tx, ns, String(payment.invoice_id), command.id);
+        break;
+      }
       case 'invoice':
         await exists('tenants', command.tenant_id);
         await tx.execute({
-          sql: `INSERT INTO ${ns}invoices VALUES (?,?,?,?,?)`,
+          sql: `INSERT INTO ${ns}${command.mode === 'draft' ? 'drafts' : 'invoices'} VALUES (?,?,?,?,?)`,
           args: [
             `INV-${id.slice(0, 8).toUpperCase()}`,
             command.tenant_id,
@@ -427,6 +505,9 @@ export async function mutate(
             command.description,
           ],
         });
+        if (command.mode === 'send')
+          delivery = await enqueue(tx, ns, `INV-${id.slice(0, 8).toUpperCase()}`);
+        if (command.mode === 'draft') activity = 'Invoice draft saved';
         break;
       case 'payment': {
         const invoice = (
@@ -457,6 +538,10 @@ export async function mutate(
             command.reference,
           ],
         });
+        if (
+          (await tx.execute(`SELECT receipts FROM ${ns}mail_settings WHERE id=1`)).rows[0]?.receipts
+        )
+          delivery = await enqueue(tx, ns, command.invoice_id, id);
         break;
       }
       case 'supplier': {
@@ -693,13 +778,17 @@ export async function mutate(
       args: [randomUUID(), activity, new Date().toISOString()],
     });
     await tx.commit();
-    return { id };
   } catch (e) {
     await tx.rollback();
     throw e;
   } finally {
     tx.close();
   }
+  // The financial transaction is final even if the provider is unavailable.
+  const mail = delivery
+    ? await deliver(db, ns, actor.name, delivery).catch(() => 'Pending')
+    : undefined;
+  return { id, mail: delivery ? mail || 'Pending' : undefined };
 }
 
 // A monthly lease has one rent invoice per due month. Respect existing manual invoices.
@@ -711,8 +800,13 @@ async function generateRent(tx: Transaction, ns: string, today: string, property
     })
   ).rows[0];
   if (!rule) return 0;
-  const start = String(rule.last_run || rule.starts).slice(0, 7);
+  const previous = String(rule.last_run || '').slice(0, 7);
+  const start = previous > String(rule.starts) ? previous : String(rule.starts);
   const day = String(rule.day).padStart(2, '0');
+  // Create rent in time for an advance reminder, including across month boundaries.
+  const lead = (await tx.execute(`SELECT before_days FROM ${ns}mail_settings WHERE id=1`)).rows[0];
+  const through = new Date(Date.parse(today) + Number(lead?.before_days || 0) * 86400000)
+    .toISOString().slice(0, 10);
   const created = await tx.execute({
     sql: `WITH RECURSIVE dates(due) AS (
     SELECT ? UNION ALL SELECT date(due,'+1 month') FROM dates WHERE date(due,'+1 month')<=?
@@ -722,7 +816,7 @@ async function generateRent(tx: Transaction, ns: string, today: string, property
  WHERE u.property_id=? AND u.rent>0 AND u.status='Occupied' AND d.due<=? AND d.due BETWEEN t.start AND t.end
  AND NOT EXISTS(SELECT 1 FROM ${ns}invoices i WHERE i.tenant_id=t.id AND substr(i.due,1,7)=substr(d.due,1,7))
  RETURNING id,tenant_id,substr(due,1,7) AS period`,
-    args: [start + '-' + day, today, propertyId, today],
+    args: [start + '-' + day, through, propertyId, through],
   });
   if (created.rows.length) {
     await tx.execute({
@@ -740,7 +834,8 @@ async function generateRent(tx: Transaction, ns: string, today: string, property
 export async function scheduledBilling() {
   const auth = await identity();
   const today = new Date().toISOString().slice(0, 10);
-  const orgs = (await auth.execute('SELECT database_file FROM organizations')).rows;
+  const orgs = (await auth.execute('SELECT name,database_file FROM organizations')).rows;
+  let failed = 0;
   for (const org of orgs) {
     try {
       await inOrganization(String(org.database_file), async () => {
@@ -756,6 +851,7 @@ export async function scheduledBilling() {
           ).rows.length
         )
           return;
+        await database();
         const rules = await db.execute({
           sql: `SELECT id FROM ${ns}billing WHERE enabled=1 AND (last_run IS NULL OR last_run<?)`,
           args: [today],
@@ -778,9 +874,12 @@ export async function scheduledBilling() {
             tx.close();
           }
         }
+        await runMail(db, ns, String(org.name));
       });
     } catch {
+      failed++;
       console.error('Monthly billing failed for workspace', org.database_file);
     }
   }
+  if (failed) throw new Error('Billing failed in ' + failed + ' workspaces');
 }

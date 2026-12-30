@@ -1,0 +1,8 @@
+.env*
+data/
+*.db*
+*.sqlite*
+.vercel/
+app.js
+index.html
+style.css

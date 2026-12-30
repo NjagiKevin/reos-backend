@@ -33,3 +33,10 @@ node scripts/start-tenancy-qa.cjs
 Browser tests use isolated databases and a test mailbox. Set QA_OTP=1 for the optional email code flow. Never enable LANAI_TEST_MODE on a deployed service.
 
 GitHub Actions checks pull requests and main branch changes affecting Lanai. A lanai-v* tag or manual release from main runs checks before publishing to GHCR. Deployment is a separate step.
+## Vercel and tenant email
+
+Deploy the Next.js project with root directory `frontend` and Node 24. Keep preview deployments on separate test data and mail credentials. Set production Turso credentials, RESEND_API_KEY, EMAIL_FROM on a verified sending domain, and a random CRON_SECRET (at least 32 random bytes). Use a key with permission to read email events if you need delivery confirmation. Sent means provider acceptance. A send-only key cannot confirm delivery.
+
+Vercel runs GET /api/cron/billing with a bearer secret daily during the 05 UTC hour. A persistent Node server runs the same job every five minutes. Use only one production scheduler. Check run logs and delivery history for failures. Each pass processes up to 100 queued messages per organization. For larger batches or same-day retries, use more frequent cron on a compatible plan. Missed rent is created on the next run. Reminders and invoice emails are date-specific and are not backfilled.
+
+Enable **Rent billing** per property. In **Settings → Tenant emails**, select scheduled invoices and automatic receipts, set payment instructions and choose reminder days. Three days before and three days after is a suggested starting point. Zero disables that reminder. Advance reminders create rent invoices early. Check existing unpaid invoices before enabling reminders. Test with an inbox you control before enabling customer mail.
