@@ -45,6 +45,8 @@ jobs:
         run: node scripts/start-tenancy-qa.cjs
       - name: Verify scheduled billing catch-up
         run: node scripts/check-billing-start.cjs artifacts/tenancy-qa-*/test.db
+      - name: Check invoice email rejection handling
+        run: node scripts/check-tenancy-mail.cjs
       - name: Test optional OTP
         run: node scripts/start-tenancy-qa.cjs
         env:

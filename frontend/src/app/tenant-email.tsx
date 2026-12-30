@@ -6,6 +6,16 @@ import './tenant-email.css';
 type Row = { id: string; [key: string]: string | number };
 type Actions = { busy: boolean; command: (payload: Record<string, unknown>) => Promise<boolean> };
 
+export function SenderWarning({ mode }: { mode?: string | number }) {
+  if (mode !== 'test-only' && mode !== 'unconfigured') return null;
+  return (
+    <div className="error" role="status">
+      {mode === 'test-only'
+        ? 'Test email only. Resend can only send to its account email. Verify a domain in Resend and update EMAIL_FROM to email tenants.'
+        : 'Tenant email is unavailable. Configure the sending address and Resend key.'}
+    </div>
+  );
+}
 export function EmailSettings({
   busy,
   command,
@@ -72,8 +82,9 @@ export function EmailSettings({
             </label>
           </div>
           <p>
-            Advance reminders create monthly rent invoices that many days early. Use 0 to turn off a reminder. Each reminder goes out once for unpaid balances, including
-            existing invoices, on the selected day (UTC).
+            Advance reminders create monthly rent invoices that many days early. Use 0 to turn off a
+            reminder. Each reminder goes out once for unpaid balances, including existing invoices,
+            on the selected day (UTC).
           </p>
           <label>
             Payment instructions
@@ -153,6 +164,12 @@ export function Delivery({
               {l.recipient}
               <br />
               {l.created} UTC
+              {l.status === 'Failed' && (
+                <>
+                  <br />
+                  {l.reason || 'No reason recorded. Check Resend logs before resending.'}
+                </>
+              )}
             </p>
           ))}
         </details>

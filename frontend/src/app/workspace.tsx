@@ -7,7 +7,7 @@ import LeaseAgreements from './lease-agreements';
 import { CollectionForm, CollectionHistory } from './collection-form';
 import { flushSync } from 'react-dom';
 import { ExpenseOptions, SignVoucher, VoucherSignature } from './voucher';
-import { EmailSettings, Delivery } from './tenant-email';
+import { EmailSettings, Delivery, SenderWarning } from './tenant-email';
 import { useAccount, OrganizationSettings } from './account-shell';
 import { range, shift } from './period';
 import { LanaiLogo, WorkspaceSkeleton } from './brand';
@@ -281,9 +281,9 @@ export default function Workspace() {
         payload.method === 'Cheque'
           ? 'Cheque received. Awaiting deposit.'
           : result.mail === 'Failed'
-            ? 'Saved. Email failed. Retry from the record.'
+            ? 'Saved. Email failed. Open the delivery history for details.'
             : result.mail === 'Sent'
-              ? 'Saved and sent to the tenant'
+              ? 'Saved. Email submitted for delivery.'
               : result.mail === 'Pending'
                 ? 'Saved. Email pending.'
                 : payload.mode === 'draft'
@@ -1071,6 +1071,10 @@ export default function Workspace() {
                   </>
                 )}
               </div>
+              {((section === 'settings' && admin) ||
+                (['invoices', 'payments', 'billing'].includes(section) && canWrite('invoice'))) && (
+                <SenderWarning mode={data.mail_runtime?.[0]?.mode} />
+              )}
               {error && !modal && (
                 <div className="error" role="alert">
                   {error}

@@ -1,6 +1,6 @@
 import type { Client, Transaction, Row } from '@libsql/client';
 import { randomUUID } from 'node:crypto';
-import { sendMail, deliveryStatus } from './mail';
+import { sendMail, deliveryStatus, MailFailure } from './mail';
 import { HttpError } from './identity';
 import { z } from 'zod';
 
@@ -8,6 +8,7 @@ export const mailSchema = (ns: string) => `
 CREATE TABLE IF NOT EXISTS ${ns}mail_settings(id INTEGER PRIMARY KEY CHECK(id=1),receipts INTEGER,scheduled INTEGER,before_days INTEGER,after_days INTEGER,instructions TEXT,accent TEXT);
 CREATE TABLE IF NOT EXISTS ${ns}drafts(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL REFERENCES ${ns}tenants(id),amount INTEGER,due TEXT,description TEXT);
 CREATE TABLE IF NOT EXISTS ${ns}deliveries(id TEXT PRIMARY KEY,invoice_id TEXT REFERENCES ${ns}invoices(id),payment_id TEXT REFERENCES ${ns}payments(id),kind TEXT,recipient TEXT,status TEXT DEFAULT 'Pending',dedupe TEXT UNIQUE,provider TEXT,created TEXT DEFAULT CURRENT_TIMESTAMP,checked TEXT,claimed TEXT);
+CREATE TABLE IF NOT EXISTS ${ns}delivery_errors(id TEXT PRIMARY KEY REFERENCES ${ns}deliveries(id),reason TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS ${ns}delivery_status ON ${ns}deliveries(status,checked);`;
 
 export async function enqueue(tx: Transaction, ns: string, invoice: string, payment?: string) {
@@ -105,6 +106,7 @@ export async function deliver(db: Client, ns: string, org: string, id: string) {
     args: [id],
   });
   if (!claim.rows.length) return;
+  let reason = 'Could not prepare the email. Check the tenant and invoice details.';
   let status = 'Failed',
     provider: string | null = null;
   try {
@@ -120,7 +122,7 @@ export async function deliver(db: Client, ns: string, org: string, id: string) {
       })
     ).rows[0];
     if (!r || r.recipient !== r.email || !z.string().email().safeParse(r.email).success)
-      throw Error('Invalid recipient');
+      throw new MailFailure('Tenant email is invalid or has changed. Check the tenant record.');
     const days =
       (Date.parse(String(r.due)) - Date.parse(new Date().toISOString().slice(0, 10))) / 86400000;
     if (
@@ -133,7 +135,9 @@ export async function deliver(db: Client, ns: string, org: string, id: string) {
       status = 'Cancelled';
     else {
       const message = formatMessage(r, org);
+      reason = 'Could not create the PDF attachment.';
       const content = await attachment(message, org);
+      reason = 'No delivery confirmation from Resend. Check the provider logs before resending.';
       const response = await sendMail(String(r.email), message.subject, message.text, {
         html: message.html,
         id,
@@ -142,13 +146,23 @@ export async function deliver(db: Client, ns: string, org: string, id: string) {
       provider = response === 'local' ? null : response;
       status = 'Sent';
     }
-  } catch {
+  } catch (error) {
     status = 'Failed';
+    if (error instanceof MailFailure) reason = error.message;
   }
-  await db.execute({
+  const update = {
     sql: `UPDATE ${ns}deliveries SET status=?,provider=?,checked=CURRENT_TIMESTAMP WHERE id=?`,
     args: [status, provider, id],
-  });
+  };
+  if (status === 'Failed') {
+    await db.batch(
+      [
+        update,
+        { sql: `INSERT OR REPLACE INTO ${ns}delivery_errors VALUES (?,?)`, args: [id, reason] },
+      ],
+      'write',
+    );
+  } else await db.execute(update);
   return status;
 }
 

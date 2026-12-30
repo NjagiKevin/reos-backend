@@ -1,3 +1,4 @@
+import { senderMode } from '@/lib/mail';
 export const dynamic = 'force-dynamic';
 export function GET() {
   const configured = Boolean(
@@ -7,7 +8,7 @@ export function GET() {
     process.env.RESEND_API_KEY,
   );
   return Response.json(
-    { status: configured ? 'ready' : 'unconfigured' },
+    { status: configured ? 'ready' : 'unconfigured', tenantEmail: senderMode() },
     { status: configured ? 200 : 503, headers: { 'Cache-Control': 'no-store' } },
   );
 }

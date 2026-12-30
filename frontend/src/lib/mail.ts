@@ -2,6 +2,37 @@ import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import type { Client } from '@libsql/client';
 
+function sender() {
+  return process.env.EMAIL_FROM?.trim().replace(/^"(.+)"$/, '$1');
+}
+function mailKey() {
+  return process.env.RESEND_API_KEY?.trim().replace(/^["'](.+)["']$/, '$1');
+}
+export function senderMode() {
+  if (!sender() || !mailKey()) return 'unconfigured';
+  return /@resend\.dev\s*>?$/i.test(sender()!) ? 'test-only' : 'custom-sender';
+}
+
+// Never store provider response bodies. They can include the account email or credentials.
+export class MailFailure extends Error {}
+async function rejection(response: Response) {
+  const body = await response.json().catch(() => null);
+  const message = String(body?.message || '');
+  if (response.status === 403 && /only send testing emails|only send test emails/i.test(message))
+    return 'Resend only allows the account email with this test sender. Verify a sending domain and update EMAIL_FROM.';
+  if (response.status === 403 && /domain.*not verified|verify a domain/i.test(message))
+    return 'Verify the sending domain in Resend and check EMAIL_FROM.';
+  if (response.status === 401 || /invalid_api_key|missing_api_key/.test(String(body?.name)))
+    return 'Resend rejected the API key. Check RESEND_API_KEY.';
+  if (response.status === 403)
+    return 'Resend denied sending. Check sender verification and API key permissions.';
+  if (response.status === 429)
+    return 'Resend rate or sending quota reached. Check the quota before retrying.';
+  if (response.status === 400 || response.status === 422)
+    return 'Resend rejected the message. Check the sender and recipient addresses.';
+  return 'Resend returned HTTP ' + response.status + '. Check provider logs before resending.';
+}
+
 export async function sendMail(
   to: string,
   subject: string,
@@ -22,26 +53,28 @@ export async function sendMail(
     );
     return 'local';
   }
-  const key = process.env.RESEND_API_KEY,
-    from = process.env.EMAIL_FROM;
-  if (!key || !from) throw Error('Mail sender missing');
-  const submit = () => fetch('https://api.resend.com/emails', {
-    method: 'POST',
-    headers: {
-      Authorization: 'Bearer ' + key,
-      'Content-Type': 'application/json',
-      ...(options ? { 'Idempotency-Key': options.id } : {}),
-    },
-    body: JSON.stringify({
-      from,
-      to: [to],
-      subject,
-      text,
-      html: options?.html,
-      attachments: options?.attachments,
-    }),
-    signal: AbortSignal.timeout(10000),
-  });
+  const key = mailKey(),
+    from = sender();
+  if (!key || !from)
+    throw new MailFailure('Configure EMAIL_FROM and RESEND_API_KEY before sending.');
+  const submit = () =>
+    fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + key,
+        'Content-Type': 'application/json',
+        ...(options ? { 'Idempotency-Key': options.id } : {}),
+      },
+      body: JSON.stringify({
+        from,
+        to: [to],
+        subject,
+        text,
+        html: options?.html,
+        attachments: options?.attachments,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
   let r = await submit();
   // Keep the same message and idempotency key on provider throttling.
   if (options && r.status === 429) {
@@ -51,7 +84,7 @@ export async function sendMail(
       r = await submit();
     }
   }
-  if (!r.ok) throw Error('Mail delivery failed');
+  if (!r.ok) throw new MailFailure(await rejection(r));
   if (options) {
     const { id } = await r.json();
     if (typeof id !== 'string' || !id) throw Error('Missing delivery ID');
@@ -82,7 +115,7 @@ export async function notifyDemo(db: Client, id: number) {
 
 export async function deliveryStatus(id: string) {
   const response = await fetch('https://api.resend.com/emails/' + encodeURIComponent(id), {
-    headers: { Authorization: 'Bearer ' + process.env.RESEND_API_KEY },
+    headers: { Authorization: 'Bearer ' + mailKey() },
     cache: 'no-store',
     signal: AbortSignal.timeout(8000),
   });

@@ -1,3 +1,4 @@
+import { senderMode } from './mail';
 import {
   collect,
   collectionSchema,
@@ -265,7 +266,7 @@ export async function snapshot(role: string, propertyId?: string) {
             : name === 'vouchers' || name === 'expenses'
               ? `SELECT v.*,t.expense_type FROM ${ns}${name} v LEFT JOIN ${ns}expense_types t ON t.id=v.id`
               : name === 'deliveries'
-                ? `SELECT id,invoice_id,payment_id,kind,recipient,status,created FROM ${ns}deliveries ORDER BY rowid DESC`
+                ? `SELECT d.id,d.invoice_id,d.payment_id,d.kind,d.recipient,d.status,d.created,e.reason FROM ${ns}deliveries d LEFT JOIN ${ns}delivery_errors e ON e.id=d.id ORDER BY d.rowid DESC`
                 : `SELECT * FROM ${ns}${name}`,
     ),
     'read',
@@ -307,7 +308,7 @@ export async function snapshot(role: string, propertyId?: string) {
       'drafts',
     ])
       data[k] = [];
-  return data;
+  return { ...data, mail_runtime: [{ id: 'sender', mode: senderMode() }] };
 }
 const text = z.string().trim().min(1).max(250),
   date = z
