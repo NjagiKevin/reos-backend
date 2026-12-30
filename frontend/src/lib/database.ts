@@ -1,0 +1,786 @@
+import { connectStorage, sharedStorage } from './storage';
+import type { Client, Transaction } from '@libsql/client';
+import { randomUUID } from 'node:crypto';
+import { HttpError, identity } from './identity';
+import { z } from 'zod';
+import { AsyncLocalStorage } from 'node:async_hooks';
+const context = new AsyncLocalStorage<string>();
+const globalDb = globalThis as unknown as {
+  reosClients?: Map<string, Client>;
+  reosInits?: Map<string, Promise<void>>;
+};
+function key() {
+  const value = context.getStore();
+  if (!value) throw new Error('Organization context required');
+  return value;
+}
+function client() {
+  const file = key();
+  globalDb.reosClients ??= new Map();
+  let db = globalDb.reosClients.get(file);
+  if (!db) {
+    db = connectStorage(file);
+    globalDb.reosClients.set(file, db);
+  }
+  return db;
+}
+export function inOrganization<T>(file: string, work: () => Promise<T>) {
+  if (!/^(reos-demo|org-[a-f0-9-]+)\.db$/.test(file))
+    throw new Error('Invalid organization database');
+  return context.run(file, work);
+}
+// The key comes from the membership lookup. Local files retain their original table names.
+function prefix() {
+  return sharedStorage() ? 'ws_' + key().slice(0, -3).replaceAll('-', '_') + '_' : '';
+}
+const schema = (
+  ns: string,
+) => `CREATE TABLE IF NOT EXISTS ${ns}properties(id TEXT PRIMARY KEY,name TEXT NOT NULL,address TEXT NOT NULL,currency TEXT NOT NULL DEFAULT 'USD',fee INTEGER NOT NULL DEFAULT 1500);
+CREATE TABLE IF NOT EXISTS ${ns}units(id TEXT PRIMARY KEY,property_id TEXT NOT NULL REFERENCES ${ns}properties(id),name TEXT NOT NULL,type TEXT NOT NULL,rent INTEGER NOT NULL,status TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}tenants(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL,phone TEXT NOT NULL,unit_id TEXT UNIQUE REFERENCES ${ns}units(id),start TEXT NOT NULL,end TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}invoices(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL REFERENCES ${ns}tenants(id),amount INTEGER NOT NULL,due TEXT NOT NULL,description TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}payments(id TEXT PRIMARY KEY,invoice_id TEXT NOT NULL REFERENCES ${ns}invoices(id),amount INTEGER NOT NULL,method TEXT NOT NULL,date TEXT NOT NULL,reference TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}expenses(id TEXT PRIMARY KEY,property_id TEXT NOT NULL REFERENCES ${ns}properties(id),category TEXT NOT NULL,description TEXT NOT NULL,amount INTEGER NOT NULL,date TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}vouchers(
+ id TEXT PRIMARY KEY,property_id TEXT NOT NULL REFERENCES ${ns}properties(id),
+ payee TEXT NOT NULL,category TEXT NOT NULL,description TEXT NOT NULL,amount INTEGER NOT NULL CHECK(amount>0),
+ date TEXT NOT NULL,prepared_by TEXT NOT NULL,prepared_id TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'Pending' CHECK(status IN ('Pending','Paid','Cancelled')),
+ expense_id TEXT UNIQUE REFERENCES ${ns}expenses(id),method TEXT,reference TEXT,paid_on TEXT,
+ closed_by TEXT,closed_id TEXT,closed_at TEXT,
+ CHECK((status='Paid')=(expense_id IS NOT NULL)),
+ UNIQUE(property_id,method,reference));
+CREATE TABLE IF NOT EXISTS ${ns}suppliers(
+ id TEXT PRIMARY KEY,property_id TEXT NOT NULL REFERENCES ${ns}properties(id),name TEXT NOT NULL COLLATE NOCASE,category TEXT NOT NULL,phone TEXT NOT NULL,email TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,UNIQUE(property_id,name));
+CREATE TABLE IF NOT EXISTS ${ns}voucher_suppliers(id TEXT PRIMARY KEY REFERENCES ${ns}vouchers(id),supplier_id TEXT NOT NULL REFERENCES ${ns}suppliers(id));
+CREATE TABLE IF NOT EXISTS ${ns}reviews(id TEXT PRIMARY KEY REFERENCES ${ns}vouchers(id),decision TEXT NOT NULL CHECK(decision IN ('Approved','Rejected')),reviewer TEXT NOT NULL,reviewer_id TEXT NOT NULL,reviewed_at TEXT NOT NULL,note TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}billing(id TEXT PRIMARY KEY REFERENCES ${ns}properties(id),enabled INTEGER NOT NULL,day INTEGER NOT NULL,starts TEXT NOT NULL,last_run TEXT);
+CREATE TABLE IF NOT EXISTS ${ns}rent_runs(id TEXT PRIMARY KEY REFERENCES ${ns}invoices(id),tenant_id TEXT NOT NULL REFERENCES ${ns}tenants(id),period TEXT NOT NULL,UNIQUE(tenant_id,period));
+CREATE TABLE IF NOT EXISTS ${ns}maintenance(id TEXT PRIMARY KEY,unit_id TEXT NOT NULL REFERENCES ${ns}units(id),title TEXT NOT NULL,priority TEXT NOT NULL,status TEXT NOT NULL,date TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}leads(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL,interest TEXT NOT NULL,status TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}activity(id TEXT PRIMARY KEY,message TEXT NOT NULL,date TEXT NOT NULL);`;
+async function init() {
+  const db = client();
+  const ns = prefix();
+  await db.executeMultiple(schema(ns));
+  if (
+    process.env.TURSO_DATABASE_URL ||
+    process.env.LANAI_TEST_MODE !== '1' ||
+    key() !== 'reos-demo.db'
+  )
+    return;
+  const found = await db.execute(`SELECT id FROM ${ns}properties LIMIT 1`);
+  if (found.rows.length) return;
+  const tx = await db.transaction('write');
+  try {
+    await tx.execute({
+      sql: `INSERT OR IGNORE INTO ${ns}properties VALUES (?,?,?,?,?)`,
+      args: [
+        'watifa',
+        'Watifa Apartments',
+        'Residential portfolio · Lanai Property Managers',
+        'USD',
+        1500,
+      ],
+    });
+    const units = [
+      ['001', 'One bedroom', 100000, 'Available'],
+      ['002', 'One bedroom', 0, 'Non-lettable'],
+      ['003', 'One bedroom', 100000, 'Occupied'],
+      ['004', 'One bedroom', 100000, 'Occupied'],
+      ['101', 'One bedroom', 100000, 'Available'],
+      ['102', 'One bedroom', 100000, 'Occupied'],
+      ['103', 'One bedroom', 100000, 'Available'],
+      ['104', 'One bedroom', 100000, 'Available'],
+      ['201', 'Two bedroom', 180000, 'Occupied'],
+      ['202', 'Two bedroom', 200000, 'Occupied'],
+      ['301', 'Two bedroom', 150000, 'Occupied'],
+      ['302', 'Two bedroom', 150000, 'Occupied'],
+    ];
+    for (const u of units)
+      await tx.execute({
+        sql: `INSERT INTO ${ns}units VALUES (?,?,?,?,?,?)`,
+        args: [u[0], 'watifa', ...u],
+      });
+    const people = [
+      ['003', 'Wol Agany', 100000, 'Cash'],
+      ['004', 'Bak Deng', 100000, 'Cash'],
+      ['102', 'Victor', 100000, 'Bank transfer'],
+      ['201', 'Adut Henry', 180000, 'Bank transfer'],
+      ['202', 'Majok', 200000, 'Cash'],
+      ['301', 'Tarig', 150000, 'Bank transfer'],
+      ['302', 'Ahmed', 150000, 'Bank transfer'],
+    ];
+    for (const [i, p] of people.entries()) {
+      const id = `tenant-${p[0]}`,
+        invoice = `INV-2026-${String(i + 1).padStart(3, '0')}`;
+      await tx.execute({
+        sql: `INSERT INTO ${ns}tenants VALUES (?,?,?,?,?,?,?)`,
+        args: [
+          id,
+          p[1],
+          `${String(p[1]).toLowerCase().replaceAll(' ', '.')}@example.com`,
+          '',
+          p[0],
+          '2026-12-01',
+          '2027-11-30',
+        ],
+      });
+      await tx.execute({
+        sql: `INSERT INTO ${ns}invoices VALUES (?,?,?,?,?)`,
+        args: [invoice, id, p[2], '2026-12-01', 'December rent'],
+      });
+      await tx.execute({
+        sql: `INSERT INTO ${ns}payments VALUES (?,?,?,?,?,?)`,
+        args: [randomUUID(), invoice, p[2], p[3], '2026-12-20', `DEMO-${i + 1}`],
+      });
+    }
+    const costs = [
+      ['Tokens', 'Whole month', 160000],
+      ['Garbage collection', 'Monthly collection', 3500],
+      ['Water trips', '10 trips at $24', 24000],
+      ['Sewage', 'One service', 6000],
+      ['Caretaker', 'Monthly payment', 10000],
+      ['Cleaners', 'One cleaner', 8000],
+      ['Detergents', 'Cleaning supplies', 3400],
+      ['Security', 'Two guards', 30000],
+      ['Food', 'Caretaker and cleaner', 5000],
+      ['Security water', 'Water', 900],
+      ['CCTV certificate', 'Legal fees', 9100],
+      ['Airtime', 'Watifa airtime', 700],
+    ];
+    for (const c of costs)
+      await tx.execute({
+        sql: `INSERT INTO ${ns}expenses VALUES (?,?,?,?,?,?)`,
+        args: [randomUUID(), 'watifa', ...c, '2026-12-20'],
+      });
+    await tx.execute({
+      sql: `INSERT INTO ${ns}maintenance VALUES (?,?,?,?,?,?)`,
+      args: [
+        randomUUID(),
+        '103',
+        'Prepare vacant unit for viewing',
+        'Normal',
+        'Open',
+        '2026-12-29',
+      ],
+    });
+    await tx.execute({
+      sql: `INSERT INTO ${ns}leads VALUES (?,?,?,?,?)`,
+      args: [randomUUID(), 'Alex Morgan', 'alex@example.com', 'One bedroom', 'New'],
+    });
+    await tx.execute({
+      sql: `INSERT INTO ${ns}activity VALUES (?,?,?)`,
+      args: [randomUUID(), 'Demo workspace created', new Date().toISOString()],
+    });
+    await tx.commit();
+  } catch (e) {
+    await tx.rollback();
+    throw e;
+  } finally {
+    tx.close();
+  }
+}
+export async function database() {
+  globalDb.reosInits ??= new Map();
+  const file = key();
+  if (!globalDb.reosInits.has(file))
+    globalDb.reosInits.set(
+      file,
+      init().catch((e) => {
+        globalDb.reosInits?.delete(file);
+        throw e;
+      }),
+    );
+  await globalDb.reosInits.get(file);
+  return client();
+}
+export async function snapshot() {
+  const db = await database();
+  const ns = prefix();
+  const names = [
+    'properties',
+    'units',
+    'tenants',
+    'invoices',
+    'payments',
+    'expenses',
+    'vouchers',
+    'suppliers',
+    'voucher_suppliers',
+    'reviews',
+    'billing',
+    'rent_runs',
+    'maintenance',
+    'leads',
+    'activity',
+  ];
+  // Read the complete tenant snapshot in one Turso round trip.
+  const results = await db.batch(
+    names.map((name) => `SELECT * FROM ${ns}${name}`),
+    'read',
+  );
+  return Object.fromEntries(names.map((name, i) => [name, results[i].rows]));
+}
+const text = z.string().trim().min(1).max(250),
+  date = z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .refine(
+      (s) => !Number.isNaN(Date.parse(s)) && new Date(s).toISOString().slice(0, 10) === s,
+      'Invalid date',
+    ),
+  amount = z.coerce
+    .number()
+    .positive()
+    .max(100000000)
+    .refine(
+      (n) => Math.abs(n * 100 - Math.round(n * 100)) < 0.00001,
+      'Use at most two decimal places',
+    );
+const commands = z.discriminatedUnion('action', [
+  z.object({ action: z.literal('property'), name: text, address: text }),
+  z.object({
+    action: z.literal('unit'),
+    property_id: text,
+    name: text,
+    type: z.enum(['One bedroom', 'Two bedroom', 'Studio', 'Three bedroom']),
+    rent: amount,
+  }),
+  z.object({
+    action: z.literal('tenant'),
+    name: text,
+    email: z.string().email(),
+    phone: z.string().max(50),
+    unit_id: text,
+    start: date,
+    end: date,
+  }),
+  z.object({ action: z.literal('invoice'), tenant_id: text, amount, due: date, description: text }),
+  z.object({
+    action: z.literal('payment'),
+    invoice_id: text,
+    amount,
+    method: z.enum(['Cash', 'Bank transfer', 'Mobile money']),
+    date,
+    reference: text,
+  }),
+  z.object({
+    action: z.literal('supplier'),
+    id: text.optional(),
+    property_id: text,
+    name: text,
+    category: text,
+    phone: z.string().trim().max(60).default(''),
+    email: z.union([z.literal(''), z.string().trim().email().max(254)]).default(''),
+  }),
+  z.object({ action: z.literal('supplier-status'), id: text, active: z.boolean() }),
+  z.object({
+    action: z.literal('review'),
+    id: text,
+    decision: z.enum(['Approved', 'Rejected']),
+    note: z.string().trim().max(250).default(''),
+  }),
+  z.object({
+    action: z.literal('billing'),
+    property_id: text,
+    enabled: z.boolean(),
+    day: z.coerce.number().int().min(1).max(28),
+  }),
+  z.object({ action: z.literal('bill-now'), property_id: text }),
+  z.object({
+    action: z.literal('voucher'),
+    supplier_id: z.string().optional(),
+    property_id: text,
+    payee: text,
+    category: text,
+    description: text,
+    amount: amount.refine((n) => n >= 0.01),
+    date,
+  }),
+  z.object({
+    action: z.literal('settle'),
+    id: text,
+    method: z.enum(['Cash', 'Bank transfer', 'Mobile money', 'Cheque']),
+    reference: text,
+    date: date.refine(
+      (d) => d <= new Date().toISOString().slice(0, 10),
+      'Payment date cannot be in the future',
+    ),
+  }),
+  z.object({ action: z.literal('cancel-voucher'), id: text }),
+  z.object({
+    action: z.literal('expense'),
+    property_id: text,
+    category: text,
+    description: text,
+    amount,
+    date,
+  }),
+  z.object({
+    action: z.literal('maintenance'),
+    unit_id: text,
+    title: text,
+    priority: z.enum(['Low', 'Normal', 'Urgent']),
+  }),
+  z.object({
+    action: z.literal('resolve'),
+    id: text,
+    status: z.enum(['Open', 'In progress', 'Resolved']),
+  }),
+  z.object({ action: z.literal('lead'), name: text, email: z.string().email(), interest: text }),
+  z.object({
+    action: z.literal('lead-status'),
+    id: text,
+    status: z.enum(['New', 'Contacted', 'Viewing', 'Converted']),
+  }),
+  z.object({ action: z.literal('fee'), property_id: text, fee: z.coerce.number().min(0).max(100) }),
+]);
+export async function mutate(
+  input: unknown,
+  actor: { userId: string; userName: string; role: string },
+) {
+  const command = commands.parse(input);
+  const db = await database();
+  const ns = prefix();
+  const tx = await db.transaction('write');
+  const id =
+    command.action === 'voucher' ? 'PV-' + randomUUID().slice(0, 8).toUpperCase() : randomUUID();
+  let activity = `${command.action.replaceAll('-', ' ')} saved`;
+  const cents = (n: number) => Math.round(n * 100);
+  const exists = async (table: string, key: string) => {
+    if (
+      !(await tx.execute({ sql: `SELECT id FROM ${ns}${table} WHERE id=?`, args: [key] })).rows
+        .length
+    )
+      throw new HttpError(400, 'Record not found');
+  };
+  try {
+    switch (command.action) {
+      case 'property':
+        await tx.execute({
+          sql: `INSERT INTO ${ns}properties VALUES (?,?,?,?,?)`,
+          args: [id, command.name, command.address, 'USD', 1500],
+        });
+        break;
+      case 'unit':
+        await exists('properties', command.property_id);
+        if (
+          (
+            await tx.execute({
+              sql: `SELECT id FROM ${ns}units WHERE property_id=? AND name=?`,
+              args: [command.property_id, command.name],
+            })
+          ).rows.length
+        )
+          throw new HttpError(400, 'Unit name already exists');
+        await tx.execute({
+          sql: `INSERT INTO ${ns}units VALUES (?,?,?,?,?,?)`,
+          args: [
+            id,
+            command.property_id,
+            command.name,
+            command.type,
+            cents(command.rent),
+            'Available',
+          ],
+        });
+        break;
+      case 'tenant': {
+        const unit = (
+          await tx.execute({
+            sql: `SELECT status FROM ${ns}units WHERE id=?`,
+            args: [command.unit_id],
+          })
+        ).rows[0];
+        if (!unit || unit.status !== 'Available')
+          throw new HttpError(400, 'Choose an available unit');
+        if (command.end <= command.start)
+          throw new HttpError(400, 'Lease end must follow start date');
+        await tx.execute({
+          sql: `INSERT INTO ${ns}tenants VALUES (?,?,?,?,?,?,?)`,
+          args: [
+            id,
+            command.name,
+            command.email,
+            command.phone,
+            command.unit_id,
+            command.start,
+            command.end,
+          ],
+        });
+        await tx.execute({
+          sql: `UPDATE ${ns}units SET status='Occupied' WHERE id=?`,
+          args: [command.unit_id],
+        });
+        break;
+      }
+      case 'invoice':
+        await exists('tenants', command.tenant_id);
+        await tx.execute({
+          sql: `INSERT INTO ${ns}invoices VALUES (?,?,?,?,?)`,
+          args: [
+            `INV-${id.slice(0, 8).toUpperCase()}`,
+            command.tenant_id,
+            cents(command.amount),
+            command.due,
+            command.description,
+          ],
+        });
+        break;
+      case 'payment': {
+        const invoice = (
+          await tx.execute({
+            sql: `SELECT amount FROM ${ns}invoices WHERE id=?`,
+            args: [command.invoice_id],
+          })
+        ).rows[0];
+        if (!invoice) throw new HttpError(400, 'Invoice not found');
+        const paid = Number(
+          (
+            await tx.execute({
+              sql: `SELECT COALESCE(SUM(amount),0) AS paid FROM ${ns}payments WHERE invoice_id=?`,
+              args: [command.invoice_id],
+            })
+          ).rows[0].paid,
+        );
+        if (cents(command.amount) > Number(invoice.amount) - paid)
+          throw new HttpError(400, 'Payment exceeds outstanding balance');
+        await tx.execute({
+          sql: `INSERT INTO ${ns}payments VALUES (?,?,?,?,?,?)`,
+          args: [
+            id,
+            command.invoice_id,
+            cents(command.amount),
+            command.method,
+            command.date,
+            command.reference,
+          ],
+        });
+        break;
+      }
+      case 'supplier': {
+        await exists('properties', command.property_id);
+        if (
+          (
+            await tx.execute({
+              sql: `SELECT 1 FROM ${ns}suppliers WHERE property_id=? AND name=? AND id<>?`,
+              args: [command.property_id, command.name, command.id || ''],
+            })
+          ).rows.length
+        )
+          throw new HttpError(409, 'Supplier already exists for this property');
+        if (command.id) {
+          const saved = await tx.execute({
+            sql: `UPDATE ${ns}suppliers SET name=?,category=?,email=?,phone=? WHERE id=? AND property_id=?`,
+            args: [
+              command.name,
+              command.category,
+              command.email,
+              command.phone,
+              command.id,
+              command.property_id,
+            ],
+          });
+          if (!saved.rowsAffected) throw new HttpError(404, 'Supplier not found');
+        } else
+          await tx.execute({
+            sql: `INSERT INTO ${ns}suppliers(id,property_id,name,category,email,phone) VALUES(?,?,?,?,?,?)`,
+            args: [
+              id,
+              command.property_id,
+              command.name,
+              command.category,
+              command.email,
+              command.phone,
+            ],
+          });
+        activity = 'Supplier ' + command.name + ' saved by ' + actor.userName;
+        break;
+      }
+      case 'supplier-status':
+        if (!['owner', 'admin'].includes(actor.role))
+          throw new HttpError(403, 'Administrator required');
+        await exists('suppliers', command.id);
+        await tx.execute({
+          sql: `UPDATE ${ns}suppliers SET active=? WHERE id=?`,
+          args: [Number(command.active), command.id],
+        });
+        break;
+      case 'billing':
+      case 'bill-now': {
+        if (!['owner', 'admin'].includes(actor.role))
+          throw new HttpError(403, 'Administrator required');
+        await exists('properties', command.property_id);
+        const today = new Date().toISOString().slice(0, 10);
+        if (command.action === 'billing') {
+          await tx.execute({
+            sql: `INSERT INTO ${ns}billing(id,enabled,day,starts) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,day=excluded.day,starts=excluded.starts,last_run=NULL`,
+            args: [command.property_id, Number(command.enabled), command.day, today.slice(0, 7)],
+          });
+          activity =
+            'Monthly billing ' + (command.enabled ? 'enabled' : 'paused') + ' by ' + actor.userName;
+        }
+        const count = await generateRent(tx, ns, today, command.property_id);
+        activity += ' / ' + count + ' rent invoices created';
+        break;
+      }
+      case 'review': {
+        if (!['owner', 'admin'].includes(actor.role))
+          throw new HttpError(403, 'Only administrators can review vouchers');
+        if (command.decision === 'Rejected' && !command.note)
+          throw new HttpError(400, 'Give a reason for rejecting this voucher');
+        const review = await tx.execute({
+          sql: `INSERT OR IGNORE INTO ${ns}reviews SELECT id,?,?,?,?,? FROM ${ns}vouchers WHERE id=? AND status='Pending'`,
+          args: [
+            command.decision,
+            actor.userName,
+            actor.userId,
+            new Date().toISOString(),
+            command.note,
+            command.id,
+          ],
+        });
+        if (!review.rowsAffected)
+          throw new HttpError(409, 'Voucher is unavailable or already reviewed');
+        if (command.decision === 'Rejected')
+          await tx.execute({
+            sql: `UPDATE ${ns}vouchers SET status='Cancelled',closed_by=?,closed_id=?,closed_at=? WHERE id=?`,
+            args: [actor.userName, actor.userId, new Date().toISOString(), command.id],
+          });
+        activity = command.id + ' ' + command.decision + ' by ' + actor.userName;
+        break;
+      }
+      case 'voucher':
+        await exists('properties', command.property_id);
+        await tx.execute({
+          sql: `INSERT INTO ${ns}vouchers(id,property_id,payee,category,description,amount,date,prepared_by,prepared_id) VALUES(?,?,?,?,?,?,?,?,?)`,
+          args: [
+            id,
+            command.property_id,
+            command.payee,
+            command.category,
+            command.description,
+            cents(command.amount),
+            command.date,
+            actor.userName,
+            actor.userId,
+          ],
+        });
+        if (command.supplier_id) {
+          const linked = await tx.execute({
+            sql: `INSERT INTO ${ns}voucher_suppliers SELECT ?,id FROM ${ns}suppliers WHERE property_id=? AND active=1 AND id=? AND name=?`,
+            args: [id, command.property_id, command.supplier_id, command.payee],
+          });
+          if (!linked.rowsAffected)
+            throw new HttpError(400, 'Choose an active supplier for this property');
+        }
+        activity = id + ' prepared by ' + actor.userName;
+        break;
+      case 'settle':
+      case 'cancel-voucher': {
+        if (!['owner', 'admin'].includes(actor.role))
+          throw new HttpError(403, 'Only owners and admins can close vouchers');
+        const v = (
+          await tx.execute({ sql: `SELECT * FROM ${ns}vouchers WHERE id=?`, args: [command.id] })
+        ).rows[0];
+        if (!v) throw new HttpError(404, 'Voucher not found');
+        if (v.status !== 'Pending') throw new HttpError(409, 'Voucher already closed');
+        const payment = command.action === 'settle' ? command : null;
+        if (payment) {
+          if (
+            !(
+              await tx.execute({
+                sql: `SELECT 1 FROM ${ns}reviews WHERE id=? AND decision='Approved'`,
+                args: [v.id],
+              })
+            ).rows.length
+          )
+            throw new HttpError(409, 'Approve the voucher before recording a payment');
+          if (payment.date < String(v.date))
+            throw new HttpError(400, 'Payment predates the voucher');
+          if (
+            (
+              await tx.execute({
+                sql: `SELECT 1 FROM ${ns}vouchers WHERE property_id=? AND method=? AND reference=?`,
+                args: [v.property_id, payment.method, payment.reference],
+              })
+            ).rows.length
+          )
+            throw new HttpError(409, 'Payment reference already used for this property and method');
+          await tx.execute({
+            sql: `INSERT INTO ${ns}expenses VALUES(?,?,?,?,?,?)`,
+            args: [id, v.property_id, v.category, v.description, v.amount, payment.date],
+          });
+        }
+        const status = payment ? 'Paid' : 'Cancelled';
+        const updated = await tx.execute({
+          sql: `UPDATE ${ns}vouchers SET status=?,expense_id=?,method=?,reference=?,paid_on=?,closed_by=?,closed_id=?,closed_at=? WHERE id=? AND status='Pending'`,
+          args: [
+            status,
+            payment ? id : null,
+            payment?.method ?? null,
+            payment?.reference ?? null,
+            payment?.date ?? null,
+            actor.userName,
+            actor.userId,
+            new Date().toISOString(),
+            v.id,
+          ],
+        });
+        if (!updated.rowsAffected) throw new HttpError(409, 'Voucher already closed');
+        activity = v.id + ' marked ' + status + ' by ' + actor.userName;
+        break;
+      }
+      case 'expense':
+        await exists('properties', command.property_id);
+        await tx.execute({
+          sql: `INSERT INTO ${ns}expenses VALUES (?,?,?,?,?,?)`,
+          args: [
+            id,
+            command.property_id,
+            command.category,
+            command.description,
+            cents(command.amount),
+            command.date,
+          ],
+        });
+        break;
+      case 'maintenance':
+        await exists('units', command.unit_id);
+        await tx.execute({
+          sql: `INSERT INTO ${ns}maintenance VALUES (?,?,?,?,?,?)`,
+          args: [
+            id,
+            command.unit_id,
+            command.title,
+            command.priority,
+            'Open',
+            new Date().toISOString().slice(0, 10),
+          ],
+        });
+        break;
+      case 'resolve':
+        await exists('maintenance', command.id);
+        await tx.execute({
+          sql: `UPDATE ${ns}maintenance SET status=? WHERE id=?`,
+          args: [command.status, command.id],
+        });
+        break;
+      case 'lead':
+        await tx.execute({
+          sql: `INSERT INTO ${ns}leads VALUES (?,?,?,?,?)`,
+          args: [id, command.name, command.email, command.interest, 'New'],
+        });
+        break;
+      case 'lead-status':
+        await exists('leads', command.id);
+        await tx.execute({
+          sql: `UPDATE ${ns}leads SET status=? WHERE id=?`,
+          args: [command.status, command.id],
+        });
+        break;
+      case 'fee':
+        await exists('properties', command.property_id);
+        await tx.execute({
+          sql: `UPDATE ${ns}properties SET fee=? WHERE id=?`,
+          args: [cents(command.fee), command.property_id],
+        });
+        break;
+    }
+    await tx.execute({
+      sql: `INSERT INTO ${ns}activity VALUES (?,?,?)`,
+      args: [randomUUID(), activity, new Date().toISOString()],
+    });
+    await tx.commit();
+    return { id };
+  } catch (e) {
+    await tx.rollback();
+    throw e;
+  } finally {
+    tx.close();
+  }
+}
+
+// A monthly lease has one rent invoice per due month. Respect existing manual invoices.
+async function generateRent(tx: Transaction, ns: string, today: string, propertyId: string) {
+  const rule = (
+    await tx.execute({
+      sql: `SELECT * FROM ${ns}billing WHERE id=? AND enabled=1`,
+      args: [propertyId],
+    })
+  ).rows[0];
+  if (!rule) return 0;
+  const start = String(rule.last_run || rule.starts).slice(0, 7);
+  const day = String(rule.day).padStart(2, '0');
+  const created = await tx.execute({
+    sql: `WITH RECURSIVE dates(due) AS (
+    SELECT ? UNION ALL SELECT date(due,'+1 month') FROM dates WHERE date(due,'+1 month')<=?
+ ) INSERT INTO ${ns}invoices(id,tenant_id,amount,due,description)
+ SELECT 'RENT-'||hex(randomblob(8)),t.id,u.rent,d.due,'Monthly rent / '||substr(d.due,1,7)
+ FROM ${ns}tenants t JOIN ${ns}units u ON t.unit_id=u.id CROSS JOIN dates d
+ WHERE u.property_id=? AND u.rent>0 AND u.status='Occupied' AND d.due<=? AND d.due BETWEEN t.start AND t.end
+ AND NOT EXISTS(SELECT 1 FROM ${ns}invoices i WHERE i.tenant_id=t.id AND substr(i.due,1,7)=substr(d.due,1,7))
+ RETURNING id,tenant_id,substr(due,1,7) AS period`,
+    args: [start + '-' + day, today, propertyId, today],
+  });
+  if (created.rows.length) {
+    await tx.execute({
+      sql: `INSERT INTO ${ns}rent_runs SELECT id,tenant_id,substr(due,1,7) FROM ${ns}invoices WHERE id LIKE 'RENT-%' AND id NOT IN (SELECT id FROM ${ns}rent_runs)`,
+      args: [],
+    });
+  }
+  await tx.execute({
+    sql: `UPDATE ${ns}billing SET last_run=? WHERE id=?`,
+    args: [today, propertyId],
+  });
+  return created.rows.length;
+}
+
+export async function scheduledBilling() {
+  const auth = await identity();
+  const today = new Date().toISOString().slice(0, 10);
+  const orgs = (await auth.execute('SELECT database_file FROM organizations')).rows;
+  for (const org of orgs) {
+    try {
+      await inOrganization(String(org.database_file), async () => {
+        const db = client(),
+          ns = prefix();
+        // Skip unopened workspaces. The scheduler must never seed demo records.
+        if (
+          !(
+            await db.execute({
+              sql: "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+              args: [ns + 'billing'],
+            })
+          ).rows.length
+        )
+          return;
+        const rules = await db.execute({
+          sql: `SELECT id FROM ${ns}billing WHERE enabled=1 AND (last_run IS NULL OR last_run<?)`,
+          args: [today],
+        });
+        for (const row of rules.rows) {
+          const tx = await db.transaction('write');
+          try {
+            const count = await generateRent(tx, ns, today, String(row.id));
+            if (count)
+              await tx.execute({
+                sql: `INSERT INTO ${ns}activity VALUES(?,?,?)`,
+                args: [
+                  randomUUID(),
+                  count + ' scheduled rent invoices created',
+                  new Date().toISOString(),
+                ],
+              });
+            await tx.commit();
+          } finally {
+            tx.close();
+          }
+        }
+      });
+    } catch {
+      console.error('Monthly billing failed for workspace', org.database_file);
+    }
+  }
+}

@@ -1,0 +1,22 @@
+name: lanai-workspace
+services:
+  web:
+    build:
+      context: .
+      target: runtime
+    image: ${LANAI_IMAGE:-lanai-workspace:latest}
+    init: true
+    restart: unless-stopped
+    ports:
+      - "${LANAI_PORT:-3002}:3002"
+    environment:
+      TURSO_DATABASE_URL: ${TURSO_DATABASE_URL:?Provide the Lanai Turso URL}
+      TURSO_AUTH_TOKEN: ${TURSO_AUTH_TOKEN:?Provide the Lanai database token}
+      RESEND_API_KEY: ${RESEND_API_KEY:?Provide the Resend key}
+      EMAIL_FROM: ${EMAIL_FROM:?Provide a verified sender}
+      LANAI_OTP_ENABLED: ${LANAI_OTP_ENABLED:-false}
+      LANAI_TEST_MODE: "0"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

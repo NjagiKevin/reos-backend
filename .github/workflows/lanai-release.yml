@@ -1,0 +1,39 @@
+name: Publish Lanai image
+on:
+  push:
+    tags: ["lanai-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/lanai-ci.yml
+  publish:
+    needs: checks
+    if: startsWith(github.ref, 'refs/tags/lanai-v') || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Sign in to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Publish tested revision
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/lanai-workspace"
+          docker build --target runtime -t "$image:$GITHUB_SHA" frontend
+          docker push "$image:$GITHUB_SHA"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            docker tag "$image:$GITHUB_SHA" "$image:$GITHUB_REF_NAME"
+            docker push "$image:$GITHUB_REF_NAME"
+          fi
+          echo "Published \`$image:$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
