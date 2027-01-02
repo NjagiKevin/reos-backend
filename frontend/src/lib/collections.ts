@@ -1,4 +1,4 @@
-﻿import { createHash } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import type { Client, Transaction } from '@libsql/client';
 import { z } from 'zod';
 import { HttpError } from './identity';
@@ -83,7 +83,7 @@ export async function proof(db: Client, ns: string, id: string, kind: string) {
 async function checkBalance(tx: Transaction, ns: string, invoice: string, amount: number) {
   const row = (
     await tx.execute({
-      sql: `SELECT amount-COALESCE((SELECT SUM(amount) FROM ${ns}payments WHERE invoice_id=i.id),0) remaining FROM ${ns}invoices i WHERE id=?`,
+      sql: `SELECT amount-COALESCE((SELECT SUM(amount) FROM ${ns}payments WHERE invoice_id=i.id),0) remaining FROM ${ns}invoices i WHERE id=? AND amount>0`,
       args: [invoice],
     })
   ).rows[0];

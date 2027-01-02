@@ -440,6 +440,8 @@ const assert = require('assert/strict');
   await expect(page.getByText('City security')).toBeVisible();
   page.on('request', watch);
   await page.getByRole('link', { name: 'Payment vouchers', exact: true }).click();
+  await expect(page).toHaveURL(baseURL + '/vouchers');
+  await expect(page.getByLabel('Voucher status')).toBeVisible();
   await expect(page.getByRole('button', { name: 'New voucher' })).toBeVisible();
   assert.deepEqual(reads, []);
   page.off('request', watch);
@@ -552,9 +554,10 @@ const assert = require('assert/strict');
     await expect(page.locator('.period-label')).toContainText(expected);
   }
   await expect(page.locator('.period-label')).toContainText('Oct 2026');
+  let netIncome;
   for (const [button, ext] of [
-    ['Download Excel', 'xlsx'],
-    ['Download PDF', 'pdf'],
+    ['Download reports XLSX', 'xlsx'],
+    ['Download reports PDF', 'pdf'],
   ]) {
     const result = page.waitForEvent('download', { timeout: 15000 });
     await page.getByRole('button', { name: button, exact: true }).click();
@@ -564,16 +567,24 @@ const assert = require('assert/strict');
     if (ext === 'xlsx') {
       const book = new (require('../frontend/node_modules/exceljs').Workbook)();
       await book.xlsx.readFile(file);
-      assert.equal(book.worksheets.length, 11);
-      assert.equal(book.getWorksheet('Monthly results').getCell('A7').value, '2026-12');
-      assert.equal(book.getWorksheet('Payment vouchers').getCell('A5').value, id);
-      assert.equal(book.getWorksheet('Expenses').getCell('D18').result, 2751.25);
-      assert.equal(book.getWorksheet('Receipts').rowCount, 12);
-      assert.equal(
-        book.getWorksheet('Owner statement').getCell('B8').result,
-        book.getWorksheet('Monthly results').getCell('E8').result,
-      );
+      assert.deepEqual(book.worksheets.map(s => s.name), ['Owner statement', 'Expenses', 'Payments']);
+      assert.equal(book.getWorksheet('Expenses').getCell('I18').result, 2751.25);
+      assert.equal(book.getWorksheet('Payments').rowCount, 12);
+      netIncome = book.getWorksheet('Owner statement').getCell('B8').result;
     } else assert.equal(require('fs').readFileSync(file).slice(0, 4).toString(), '%PDF');
+  }
+  for (const [section, sheet] of [['overview', 'Overview'], ['vouchers', 'Payment vouchers']]) {
+    await page.goto(baseURL + '/' + section);
+    await expect(page.locator('.period-label')).toContainText('Oct 2026');
+    const result = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download ' + section + ' XLSX', exact: true }).click();
+    const book = new (require('../frontend/node_modules/exceljs').Workbook)();
+    await book.xlsx.readFile(await (await result).path());
+    assert.deepEqual(book.worksheets.map(s => s.name), [sheet]);
+    if (section === 'overview') {
+      assert.equal(book.worksheets[0].getCell('A7').value, '2026-12');
+      assert.equal(book.worksheets[0].getCell('E8').result, netIncome);
+    } else assert.equal(book.worksheets[0].getCell('A5').value, id);
   }
   await page.goto(baseURL + '/invoices');
   await page

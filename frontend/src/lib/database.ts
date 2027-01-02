@@ -1,3 +1,4 @@
+import { revision, revise, audit } from './revisions';
 import { senderMode } from './mail';
 import {
   collect,
@@ -73,6 +74,8 @@ CREATE TABLE IF NOT EXISTS ${ns}billing(id TEXT PRIMARY KEY REFERENCES ${ns}prop
 CREATE TABLE IF NOT EXISTS ${ns}rent_runs(id TEXT PRIMARY KEY REFERENCES ${ns}invoices(id),tenant_id TEXT NOT NULL REFERENCES ${ns}tenants(id),period TEXT NOT NULL,UNIQUE(tenant_id,period));
 CREATE TABLE IF NOT EXISTS ${ns}maintenance(id TEXT PRIMARY KEY,unit_id TEXT NOT NULL REFERENCES ${ns}units(id),title TEXT NOT NULL,priority TEXT NOT NULL,status TEXT NOT NULL,date TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ${ns}leads(id TEXT PRIMARY KEY,name TEXT NOT NULL,email TEXT NOT NULL,interest TEXT NOT NULL,status TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS ${ns}revisions(id TEXT PRIMARY KEY,entity TEXT,record_id TEXT,actor_id TEXT,actor TEXT,operation TEXT,reason TEXT,before_json TEXT,after_json TEXT,created TEXT);
+CREATE INDEX IF NOT EXISTS ${ns}revision_lookup ON ${ns}revisions(entity,record_id);
 CREATE TABLE IF NOT EXISTS ${ns}activity(id TEXT PRIMARY KEY,message TEXT NOT NULL,date TEXT NOT NULL);
 ${collectionSchema(ns)}
 ${mailSchema(ns)}`;
@@ -244,6 +247,7 @@ export async function snapshot(role: string, propertyId?: string) {
     'maintenance',
     'leads',
     'activity',
+    'revisions',
     'drafts',
     'mail_settings',
     'deliveries',
@@ -251,23 +255,29 @@ export async function snapshot(role: string, propertyId?: string) {
   // Read the complete tenant snapshot in one Turso round trip.
   const results = await db.batch(
     names.map((name) =>
-      name === 'leases' || name === 'signed_leases'
-        ? ['owner', 'admin', 'editor'].includes(role)
-          ? name === 'leases'
-            ? `SELECT * FROM ${ns}leases ORDER BY rowid DESC`
-            : `SELECT id,lease_id,uploaded_by,created FROM ${ns}signed_leases ORDER BY rowid`
+      name === 'revisions'
+        ? ['owner', 'admin'].includes(role)
+          ? `SELECT id,entity,record_id,actor,operation,reason,created,json_extract(before_json,'$.amount') previous_amount,json_extract(after_json,'$.amount') new_amount FROM ${ns}revisions ORDER BY rowid DESC LIMIT 100`
           : 'SELECT 1 WHERE 0'
-        : name === 'collections'
-          ? `SELECT c.id,c.invoice_id,c.amount,c.method,c.received,c.receipt,c.reference,c.status,c.deposited,c.resolved,
+        : name === 'invoices' || name === 'payments'
+          ? `SELECT * FROM ${ns}${name} WHERE amount>0`
+          : name === 'leases' || name === 'signed_leases'
+            ? ['owner', 'admin', 'editor'].includes(role)
+              ? name === 'leases'
+                ? `SELECT * FROM ${ns}leases ORDER BY rowid DESC`
+                : `SELECT id,lease_id,uploaded_by,created FROM ${ns}signed_leases ORDER BY rowid`
+              : 'SELECT 1 WHERE 0'
+            : name === 'collections'
+              ? `SELECT c.id,c.invoice_id,c.amount,c.method,c.received,c.receipt,c.reference,c.status,c.deposited,c.resolved,
       ${finance(role) ? 'c.cheque,' : ''}(SELECT group_concat(kind) FROM ${ns}proofs WHERE id=c.id) docs
       FROM ${ns}collections c`
-          : name === 'reviews'
-            ? `SELECT r.*,s.signer,s.signed_at,s.ink FROM ${ns}reviews r LEFT JOIN ${ns}voucher_signatures s ON s.id=r.id`
-            : name === 'vouchers' || name === 'expenses'
-              ? `SELECT v.*,t.expense_type FROM ${ns}${name} v LEFT JOIN ${ns}expense_types t ON t.id=v.id`
-              : name === 'deliveries'
-                ? `SELECT d.id,d.invoice_id,d.payment_id,d.kind,d.recipient,d.status,d.created,e.reason FROM ${ns}deliveries d LEFT JOIN ${ns}delivery_errors e ON e.id=d.id ORDER BY d.rowid DESC`
-                : `SELECT * FROM ${ns}${name}`,
+              : name === 'reviews'
+                ? `SELECT r.*,s.signer,s.signed_at,s.ink FROM ${ns}reviews r LEFT JOIN ${ns}voucher_signatures s ON s.id=r.id`
+                : name === 'vouchers' || name === 'expenses'
+                  ? `SELECT v.*,t.expense_type${name === 'vouchers' ? `, (SELECT id FROM ${ns}revisions WHERE entity='vouchers' AND record_id=v.id ORDER BY rowid DESC LIMIT 1) revision_id` : ''} FROM ${ns}${name} v LEFT JOIN ${ns}expense_types t ON t.id=v.id WHERE v.amount>0`
+                  : name === 'deliveries'
+                    ? `SELECT d.id,d.invoice_id,d.payment_id,d.kind,d.recipient,d.status,d.created,e.reason FROM ${ns}deliveries d LEFT JOIN ${ns}delivery_errors e ON e.id=d.id ORDER BY d.rowid DESC`
+                    : `SELECT * FROM ${ns}${name}`,
     ),
     'read',
   );
@@ -327,6 +337,7 @@ const text = z.string().trim().min(1).max(250),
       'Use at most two decimal places',
     );
 const commands = z.discriminatedUnion('action', [
+  revision,
   z.object({ action: z.literal('property'), name: text, address: text }),
   z.object({
     action: z.literal('unit'),
@@ -373,6 +384,7 @@ const commands = z.discriminatedUnion('action', [
   }),
   z.object({
     action: z.literal('signed-lease'),
+    expected_terms: z.string().max(30000).optional(),
     lease_id: text,
     file: z
       .string()
@@ -393,6 +405,7 @@ const commands = z.discriminatedUnion('action', [
   z.object({ action: z.literal('supplier-status'), id: text, active: z.boolean() }),
   z.object({
     action: z.literal('review'),
+    revision_id: z.string().default(''),
     id: text,
     decision: z.enum(['Approved', 'Rejected']),
     signature: z.string().trim().max(100).optional(),
@@ -484,6 +497,9 @@ export async function mutate(
       });
     }
     switch (command.action) {
+      case 'revise':
+        activity = await revise(tx, ns, actor, command);
+        break;
       case 'property':
         await tx.execute({
           sql: `INSERT INTO ${ns}properties VALUES (?,?,?,?,?)`,
@@ -587,7 +603,7 @@ export async function mutate(
       case 'send-receipt': {
         const payment = (
           await tx.execute({
-            sql: `SELECT invoice_id FROM ${ns}payments WHERE id=?`,
+            sql: `SELECT invoice_id FROM ${ns}payments WHERE id=? AND amount>0`,
             args: [command.id],
           })
         ).rows[0];
@@ -637,7 +653,20 @@ export async function mutate(
       case 'signed-lease': {
         if (!['owner', 'admin', 'editor'].includes(actor.role))
           throw new HttpError(403, 'Lease access required');
-        await exists('leases', command.lease_id);
+        const savedLease = (
+          await tx.execute({
+            sql: `SELECT terms FROM ${ns}leases WHERE id=?`,
+            args: [command.lease_id],
+          })
+        ).rows[0];
+        if (
+          !savedLease ||
+          (command.expected_terms !== undefined && command.expected_terms !== savedLease.terms)
+        )
+          throw new HttpError(
+            409,
+            'The agreement has changed. Review the saved version before uploading.',
+          );
         const bytes = Buffer.from(command.file.split(',')[1], 'base64');
         const signature = bytes.subarray(0, 12).toString('hex');
         const mime = command.file.slice(5, command.file.indexOf(';'));
@@ -678,6 +707,9 @@ export async function mutate(
         )
           throw new HttpError(409, 'Supplier already exists for this property');
         if (command.id) {
+          const before = (
+            await tx.execute({ sql: `SELECT * FROM ${ns}suppliers WHERE id=?`, args: [command.id] })
+          ).rows[0];
           const saved = await tx.execute({
             sql: `UPDATE ${ns}suppliers SET name=?,category=?,email=?,phone=? WHERE id=? AND property_id=?`,
             args: [
@@ -690,6 +722,22 @@ export async function mutate(
             ],
           });
           if (!saved.rowsAffected) throw new HttpError(404, 'Supplier not found');
+          await audit(
+            tx,
+            ns,
+            actor,
+            'suppliers',
+            command.id,
+            before,
+            {
+              ...before,
+              name: command.name,
+              category: command.category,
+              email: command.email,
+              phone: command.phone,
+            },
+            '',
+          );
         } else
           await tx.execute({
             sql: `INSERT INTO ${ns}suppliers(id,property_id,name,category,email,phone) VALUES(?,?,?,?,?,?)`,
@@ -735,6 +783,14 @@ export async function mutate(
       case 'review': {
         if (actor.role !== 'owner')
           throw new HttpError(403, 'Only the organization owner can review vouchers');
+        const lastEdit = (
+          await tx.execute({
+            sql: `SELECT id FROM ${ns}revisions WHERE entity='vouchers' AND record_id=? ORDER BY rowid DESC LIMIT 1`,
+            args: [command.id],
+          })
+        ).rows[0];
+        if ((lastEdit?.id || '') !== command.revision_id)
+          throw new HttpError(409, 'Voucher changed. Reload before reviewing it.');
         if (command.decision === 'Rejected' && !command.note)
           throw new HttpError(400, 'Give a reason for rejecting this voucher');
         const at = new Date().toISOString();
@@ -909,13 +965,30 @@ export async function mutate(
           args: [command.status, command.id],
         });
         break;
-      case 'fee':
-        await exists('properties', command.property_id);
+      case 'fee': {
+        const property = (
+          await tx.execute({
+            sql: `SELECT * FROM ${ns}properties WHERE id=?`,
+            args: [command.property_id],
+          })
+        ).rows[0];
+        if (!property) throw new HttpError(400, 'Record not found');
+        await audit(
+          tx,
+          ns,
+          actor,
+          'properties',
+          command.property_id,
+          property,
+          { ...property, fee: cents(command.fee) },
+          'Management fee',
+        );
         await tx.execute({
           sql: `UPDATE ${ns}properties SET fee=? WHERE id=?`,
           args: [cents(command.fee), command.property_id],
         });
         break;
+      }
     }
     await tx.execute({
       sql: `INSERT INTO ${ns}activity VALUES (?,?,?)`,

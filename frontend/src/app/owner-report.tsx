@@ -1,6 +1,6 @@
 'use client';
 import { LanaiMark } from './brand';
-import { Download, Printer, ArrowDownLeft, FileText } from 'lucide-react';
+import { Printer, ArrowDownLeft, FileText } from 'lucide-react';
 import './owner-report.css';
 type RecordRow = { id: string; [key: string]: string | number };
 type Props = {
@@ -17,7 +17,7 @@ type Props = {
   invoices: RecordRow[];
   tenants: RecordRow[];
   units: RecordRow[];
-  onExport: () => void;
+  downloads: React.ReactNode;
 };
 const usd = (n: number) =>
   new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n / 100);
@@ -87,10 +87,7 @@ export default function OwnerReport(p: Props) {
           </span>
         </div>
         <div>
-          <button className="button" onClick={p.onExport}>
-            <Download size={14} />
-            Download CSV
-          </button>
+          {p.downloads}
           <button className="button dark" onClick={() => window.print()}>
             <Printer size={14} />
             Print
@@ -256,7 +253,10 @@ export default function OwnerReport(p: Props) {
               .map((e) => (
                 <tr key={e.id}>
                   <td>
-                    <strong>{String(e.category)}{e.expense_type && ' ? ' + e.expense_type}</strong>
+                    <strong>
+                      {String(e.category)}
+                      {e.expense_type && ' ? ' + e.expense_type}
+                    </strong>
                     <small>
                       {String(e.description)}
                       {e.voucher && ' / ' + e.payee + ' / ' + e.voucher}

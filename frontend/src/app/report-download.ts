@@ -1,253 +1,12 @@
 type Row = { id: string; [key: string]: string | number };
 type Cell = string | number;
-type Sheet = {
+export type Sheet = {
   name: string;
   headers: string[];
   rows: Cell[][];
   amounts: number[];
   total?: boolean;
 };
-export type Statement = {
-  property: string;
-  organization: string;
-  period: string;
-  start: string;
-  end: string;
-  rate: number;
-  income: number;
-  expenses: number;
-  fee: number;
-  net: number;
-  months: Cell[][];
-  payments: Row[];
-  costs: Row[];
-  vouchers: Row[];
-  invoices: Row[];
-  history: Row[];
-  units: Row[];
-  tenants: Row[];
-  jobs: Row[];
-};
-function schedules(p: Statement): Sheet[] {
-  const resident = (id: Cell) => p.tenants.find((t) => t.id === id);
-  const unit = (id?: Cell) => p.units.find((u) => u.id === id)?.name || '';
-  const dollars = (n: Cell) => Number(n) / 100;
-  const summary = (rows: Row[], key: string) =>
-    Array.from(new Set(rows.map((r) => r[key]))).map((value) => {
-      const group = rows.filter((r) => r[key] === value);
-      return [value, group.length, group.reduce((s, r) => s + Number(r.amount), 0) / 100];
-    });
-  const invoices = p.invoices
-    .filter((i) => String(i.due).slice(0, 7) <= p.end)
-    .map((i) => {
-      const tenant = resident(i.tenant_id);
-      const paid = p.history
-        .filter((r) => r.invoice_id === i.id && String(r.date).slice(0, 7) <= p.end)
-        .reduce((s, r) => s + Number(r.amount), 0);
-      const due = Number(i.amount) - paid;
-      return [
-        i.id,
-        unit(tenant?.unit_id),
-        tenant?.name || '',
-        i.due,
-        i.description,
-        dollars(i.amount),
-        paid / 100,
-        due / 100,
-        due === 0 ? 'Paid' : paid ? 'Partial' : 'Open',
-      ];
-    });
-  return [
-    {
-      name: 'Owner statement',
-      headers: ['Cash basis · USD', 'Amount', 'Basis'],
-      amounts: [1],
-      rows: [
-        ['Rent received', p.income / 100, 'Payments dated in period'],
-        ['Operating expenses', -p.expenses / 100, 'Recorded costs'],
-        ['Management fee', -p.fee / 100, p.rate / 100 + '% of receipts at current rate'],
-        ['Net owner income', p.net / 100, 'Receipts less expenses and fee'],
-      ],
-    },
-    {
-      name: 'Monthly results',
-      headers: ['Month', 'Receipts', 'Expenses', 'Fee', 'Owner income'],
-      amounts: [1, 2, 3, 4],
-      rows: p.months,
-      total: true,
-    },
-    {
-      name: 'Receipts',
-      headers: ['Date', 'Reference', 'Unit', 'Resident', 'Invoice', 'Method', 'Amount'],
-      amounts: [6],
-      total: true,
-      rows: p.payments.map((r) => {
-        const t = resident(p.invoices.find((i) => i.id === r.invoice_id)?.tenant_id || '');
-        return [
-          r.date,
-          r.reference,
-          unit(t?.unit_id),
-          t?.name || '',
-          r.invoice_id,
-          r.method,
-          dollars(r.amount),
-        ];
-      }),
-    },
-    {
-      name: 'Payment methods',
-      headers: ['Method', 'Receipts', 'Amount'],
-      amounts: [2],
-      rows: summary(p.payments, 'method'),
-      total: true,
-    },
-    {
-      name: 'Expenses',
-      headers: [
-        'Date',
-        'Category',
-        'Description',
-        'Amount',
-        'Voucher',
-        'Payee',
-        'Method',
-        'Reference',
-        'Expense type',
-      ],
-      amounts: [3],
-      total: true,
-      rows: p.costs.map((r) => [
-        r.date,
-        r.category,
-        r.description,
-        dollars(r.amount),
-        r.voucher,
-        r.payee,
-        r.method,
-        r.reference,
-        r.expense_type || '',
-      ]),
-    },
-    {
-      name: 'Expense categories',
-      headers: ['Category', 'Entries', 'Amount'],
-      amounts: [2],
-      total: true,
-      rows: summary(p.costs, 'category'),
-    },
-    {
-      name: 'Invoices due in period',
-      headers: [
-        'Invoice',
-        'Unit',
-        'Resident',
-        'Due',
-        'Description',
-        'Billed',
-        'Paid by end',
-        'Balance',
-        'Status',
-      ],
-      amounts: [5, 6, 7],
-      total: true,
-      rows: invoices.filter((i) => String(i[3]).slice(0, 7) >= p.start),
-    },
-    {
-      name: 'Open at period end',
-      headers: [
-        'Invoice',
-        'Unit',
-        'Resident',
-        'Due',
-        'Description',
-        'Billed',
-        'Paid by end',
-        'Balance',
-        'Status',
-      ],
-      amounts: [5, 6, 7],
-      total: true,
-      rows: invoices.filter((i) => Number(i[7]) > 0),
-    },
-    {
-      name: 'Payment vouchers',
-      headers: [
-        'Voucher',
-        'Issued',
-        'Payee',
-        'Category',
-        'Purpose',
-        'Face value',
-        'Status',
-        'Paid on',
-        'Method',
-        'Reference',
-        'Prepared by',
-        'Closed by',
-        'Decision',
-        'Reviewer',
-        'Reviewed at',
-        'Review note',
-        'Expense type',
-        'Signed by',
-        'Signed at',
-      ],
-      amounts: [5],
-      rows: p.vouchers.map((v) => [
-        v.id,
-        v.date,
-        v.payee,
-        v.category,
-        v.description,
-        dollars(v.amount),
-        v.status,
-        v.paid_on || '',
-        v.method || '',
-        v.reference || '',
-        v.prepared_by,
-        v.closed_by || '',
-        v.decision || '',
-        v.reviewer || '',
-        v.reviewed_at || '',
-        v.note || '',
-        v.expense_type || '',
-        v.signer || '',
-        v.signed_at || '',
-      ]),
-    },
-    {
-      name: 'Current rent roll',
-      headers: [
-        'Unit',
-        'Type',
-        'Status now',
-        'Monthly rent',
-        'Resident',
-        'Lease start',
-        'Lease end',
-      ],
-      amounts: [3],
-      rows: p.units.map((u) => {
-        const t = p.tenants.find((t) => t.unit_id === u.id);
-        return [
-          u.name,
-          u.type,
-          u.status,
-          dollars(u.rent),
-          t?.name || '',
-          t?.start || '',
-          t?.end || '',
-        ];
-      }),
-    },
-    {
-      name: 'Maintenance',
-      headers: ['Logged', 'Unit', 'Issue', 'Priority', 'Status now'],
-      amounts: [],
-      rows: p.jobs.map((j) => [j.date, unit(j.unit_id), j.title, j.priority, j.status]),
-    },
-  ];
-}
 const green = 'FF184638',
   mint = 'FFE8F3E9';
 const format = '"$"#,##0.00;[Red]("$"#,##0.00);"$0.00"';
@@ -258,9 +17,31 @@ function save(blob: Blob, name: string) {
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
-export async function download(p: Statement, kind: 'xlsx' | 'pdf') {
-  const name = 'Lanai-' + p.property.replace(/[^a-z0-9_-]/gi, '_') + '-' + p.start + '-' + p.end;
-  const sheets = schedules(p);
+export type Format = 'csv' | 'xlsx' | 'pdf';
+export async function download(
+  p: { organization: string; property: string; period: string; sheets: Sheet[] },
+  kind: Format,
+) {
+  const { sheets } = p;
+  const name = ['Lanai', sheets[0].name, p.property, p.period]
+    .filter(Boolean)
+    .join('-')
+    .replace(/[^a-z0-9_-]+/gi, '_');
+  if (kind === 'csv') {
+    const escape = (v: Cell) =>
+      '"' +
+      (typeof v === 'string' && /^[=+@-]/.test(v.trim()) ? "'" : '') +
+      String(v ?? '').replaceAll('"', '""') +
+      '"';
+    const lines = sheets
+      .flatMap((s) => [...(sheets.length > 1 ? [[s.name]] : []), s.headers, ...s.rows])
+      .map((r) => r.map(escape).join(','));
+    save(
+      new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }),
+      name + '.csv',
+    );
+    return;
+  }
   if (kind === 'xlsx') {
     const Excel = await import('exceljs');
     const book = new Excel.Workbook();
@@ -278,13 +59,7 @@ export async function download(p: Statement, kind: 'xlsx' | 'pdf') {
       });
       tab.addRow([p.organization + '  /  ' + p.property]);
       tab.addRow([s.name + '   |   ' + p.period + '   |   USD']);
-      tab.addRow([
-        'Generated ' +
-          new Date().toISOString().slice(0, 10) +
-          '   •   Current fee rate ' +
-          p.rate / 100 +
-          '%',
-      ]);
+      tab.addRow(['Generated ' + new Date().toISOString().slice(0, 10)]);
       tab.addRow(s.headers);
       tab.addRows(s.rows);
       for (let i = 1; i <= 3; i++) tab.mergeCells(i, 1, i, s.headers.length);
@@ -303,7 +78,7 @@ export async function download(p: Statement, kind: 'xlsx' | 'pdf') {
         }
       }
       if (s.name === 'Owner statement')
-        tab.getCell('B8').value = { formula: 'SUM(B5:B7)', result: p.net / 100 };
+        tab.getCell('B8').value = { formula: 'SUM(B5:B7)', result: Number(s.rows[3][1]) };
       s.headers.forEach((h, j) => {
         const col = tab.getColumn(j + 1);
         col.width = s.rows.reduce(
@@ -356,7 +131,7 @@ export async function download(p: Statement, kind: 'xlsx' | 'pdf') {
     );
     return;
   }
-  await pdf(p.organization, p.property + '  /  ' + p.period, sheets.slice(0, 8), name);
+  await pdf(p.organization, [p.property, p.period].filter(Boolean).join('  /  '), sheets, name);
 }
 async function pdf(org: string, subtitle: string, sheets: Sheet[], name: string) {
   const [{ jsPDF }, { autoTable }] = await Promise.all([
@@ -373,7 +148,7 @@ async function pdf(org: string, subtitle: string, sheets: Sheet[], name: string)
     doc.setTextColor(24, 70, 56).setFontSize(15).text(s.name, 38, y);
     const values = s.rows.map((r) =>
       r.map((v, i) =>
-        s.amounts.includes(i)
+        s.amounts.includes(i) && v !== ''
           ? Number(v).toLocaleString('en-US', { style: 'currency', currency: 'USD' })
           : String(v),
       ),
@@ -383,7 +158,7 @@ async function pdf(org: string, subtitle: string, sheets: Sheet[], name: string)
       margin: { top: 75, bottom: 43, left: 38, right: 38 },
       head: [s.headers],
       body: values.length ? values : [['No records']],
-      styles: { fontSize: 9, cellPadding: 7 },
+      styles: { fontSize: s.headers.length > 8 ? 8 : 9, cellPadding: s.headers.length > 8 ? 4 : 7 },
       headStyles: { fillColor: [24, 70, 56] },
       alternateRowStyles: { fillColor: [241, 247, 241] },
       rowPageBreak: 'avoid',

@@ -1,0 +1,196 @@
+.shamim-launch {
+  position: fixed;
+  bottom: 22px;
+  right: 24px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 8;
+  border: 1px solid #fff6;
+  border-radius: 40px;
+  background: #075749;
+  color: #fff;
+  box-shadow: 0 5px 22px #0e403730;
+  padding: 13px 18px;
+  font:
+    600 13px Arial,
+    sans-serif;
+  cursor: pointer;
+}
+.shamim-launch:hover {
+  background: #093f36;
+}
+.shamim {
+  position: fixed;
+  inset: auto 20px 20px auto;
+  margin: 0;
+  width: min(400px, calc(100vw - 32px));
+  height: min(620px, calc(100dvh - 48px));
+  border-radius: 20px;
+  background: white;
+  color: #173a32;
+  border: 1px solid #cfdfd7;
+  box-shadow: 0 18px 70px #06271e38;
+  padding: 0;
+  font:
+    14px/1.5 Arial,
+    sans-serif;
+}
+.shamim::backdrop {
+  background: #143e3424;
+}
+.shamim-inner {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.shamim-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #104d41;
+  padding: 18px;
+  color: white;
+}
+.shamim-head > span {
+  display: grid;
+  place-items: center;
+  background: #d7f1ce;
+  color: #104d41;
+  border-radius: 50%;
+  width: 40px;
+  height: 40px;
+  font: italic bold 23px Georgia;
+}
+.shamim-head > div {
+  flex: 1;
+  min-width: 0;
+}
+.shamim-head strong {
+  font-size: 17px;
+}
+.shamim-head small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: #dceddf;
+}
+.shamim button {
+  cursor: pointer;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  background: none;
+  border: 0;
+  color: inherit;
+  padding: 6px;
+  font: inherit;
+}
+.shamim-log {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px;
+  overscroll-behavior: contain;
+}
+.shamim-query,
+.shamim-reply {
+  padding: 13px 15px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  width: fit-content;
+  max-width: 92%;
+  margin-bottom: 14px;
+  border-radius: 16px;
+}
+.shamim-query {
+  margin-left: auto;
+  background: #105345;
+  color: white;
+  border-bottom-right-radius: 3px;
+}
+.shamim-reply {
+  background: #f0f5f2;
+  border-bottom-left-radius: 3px;
+}
+.shamim-reply a {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #006554;
+  font-weight: 600;
+  margin-top: 10px;
+}
+.shamim-reply small {
+  display: block;
+  color: #58716b;
+  margin-top: 8px;
+}
+.shamim-choices button {
+  border-radius: 25px;
+  border: 1px solid #bad8cc;
+  padding: 8px 13px;
+  color: #12604f;
+  margin: 8px 0;
+  font-size: 13px;
+}
+.shamim-choices button:hover {
+  background: #eaf7f2;
+}
+.shamim form {
+  display: flex;
+  border: 1px solid #aac7bb;
+  border-radius: 30px;
+  margin: 10px 15px 0;
+  padding: 6px 6px 6px 16px;
+  gap: 6px;
+}
+.shamim form input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+.shamim form:focus-within {
+  box-shadow: 0 0 0 2px #96cbbb;
+}
+.shamim form button {
+  border-radius: 50%;
+  background: #105345;
+  color: white;
+  width: 36px;
+  height: 36px;
+}
+.shamim-note {
+  text-align: center;
+  color: #516962;
+  padding: 9px 5px 14px;
+  font-size: 11px;
+}
+@media (max-width: 700px) {
+  .shamim-launch {
+    padding: 13px;
+    bottom: 14px;
+    right: 14px;
+  }
+  .shamim-launch span {
+    display: none;
+  }
+  .shamim {
+    bottom: 12px;
+    right: 16px;
+  }
+  .shamim form input {
+    font-size: 16px;
+  }
+}
+@media print {
+  .shamim-launch,
+  .shamim {
+    display: none !important;
+  }
+}

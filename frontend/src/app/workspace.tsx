@@ -2,7 +2,13 @@
 
 import { useRef, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 
+import './section-downloads.css';
+import type { Format, Sheet } from './report-download';
+import RevisionDialog, { type Revision } from './revision-dialog';
+import { allowed, financial, type Entity } from '../lib/revision-fields';
 import Link from 'next/link';
+import Shamim from './shamim';
+import { leaseRegister } from '../lib/lease-register';
 import LeaseAgreements from './lease-agreements';
 import { CollectionForm, CollectionHistory } from './collection-form';
 import { flushSync } from 'react-dom';
@@ -115,6 +121,28 @@ export default function Workspace() {
   const admin = ['owner', 'admin'].includes(account.organization.role);
   const pathname = usePathname();
   const section = pathname.split('/')[1] || 'overview';
+  const [revision, setRevision] = useState<Revision | null>(null);
+  function edit(entity: Entity, row: Row) {
+    if (!allowed(role, entity)) return null;
+    const launch = (reverse: boolean) => {
+      setError('');
+      setRevision({ entity, row, reverse });
+    };
+    return (
+      <span className="pv-actions">
+        {!(entity === 'payments' && row.method === 'Cheque') && (
+          <button className="text-button" onClick={() => launch(false)}>
+            {financial(entity) ? 'Correct' : entity === 'properties' ? 'Edit property' : 'Edit'}
+          </button>
+        )}
+        {financial(entity) && (
+          <button className="text-button" onClick={() => launch(true)}>
+            Reverse
+          </button>
+        )}
+      </span>
+    );
+  }
   const generation = useRef(0),
     updated = useRef(Date.now());
   const [data, setData] = useState<Data | null>(account.initialRecords),
@@ -200,6 +228,7 @@ export default function Workspace() {
   }, []);
   useEffect(() => {
     setModal('');
+    setRevision(null);
     setDetail(null);
     setError('');
     setHistoryId('');
@@ -219,6 +248,7 @@ export default function Workspace() {
       if (e.key === 'Escape') {
         setMobile(false);
         setModal('');
+        setRevision(null);
         setDetail(null);
       }
     }
@@ -227,7 +257,7 @@ export default function Workspace() {
   }, []);
 
   useEffect(() => {
-    if (!modal && !detail) return;
+    if (!modal && !detail && !revision) return;
     const previous = document.activeElement as HTMLElement | null;
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
     const items = () =>
@@ -254,7 +284,7 @@ export default function Workspace() {
       document.removeEventListener('keydown', trap);
       previous?.focus();
     };
-  }, [modal, detail]);
+  }, [modal, detail, revision]);
   async function command(payload: Record<string, unknown>) {
     setBusy(true);
     setError('');
@@ -277,6 +307,7 @@ export default function Workspace() {
       }
       await load();
       setModal('');
+      setRevision(null);
       setNotice(
         payload.method === 'Cheque'
           ? 'Cheque received. Awaiting deposit.'
@@ -312,7 +343,12 @@ export default function Workspace() {
       });
       return;
     }
-    await command({ action: modal, ...f, ...(modal === 'invoice' ? { mode } : {}) });
+    await command({
+      action: modal,
+      ...f,
+      ...(modal === 'invoice' ? { mode } : {}),
+      ...(modal === 'review' ? { revision_id: signing?.revision_id || '' } : {}),
+    });
   }
 
   if (!data)
@@ -418,10 +454,7 @@ export default function Workspace() {
       'Spaces with a bigger picture.',
       'Manage your properties and the units within them.',
     ],
-    leases: [
-      'Lease agreements',
-      'Prepare an agreement, print it for signature and file the signed copy.',
-    ],
+    leases: ['Lease agreements', 'Track expiry dates, prepare agreements and file signed copies.'],
     tenants: [
       'Good relationships start here.',
       'Residents, lease dates and contact details, together.',
@@ -485,31 +518,404 @@ export default function Workspace() {
     fees += charge;
     months.push([m, receipts / 100, out / 100, charge / 100, (receipts - out - charge) / 100]);
   }
-  async function download(kind: 'xlsx' | 'pdf') {
+  const shownUnits = matching(
+    units.map((u) => ({
+      ...u,
+      tenant:
+        u.status === 'Non-lettable'
+          ? '—'
+          : tenants.find((t) => t.unit_id === u.id)?.name || 'Vacant',
+    })),
+  );
+  const shownInvoices = matching(
+    [...drafts, ...invoices].map((i) => ({
+      ...i,
+      draft: drafts.includes(i) ? 1 : 0,
+      tenant: find('tenants', i.tenant_id),
+    })),
+  );
+  const shownVouchers = matching(
+    voucherFilter === 'Approved'
+      ? approved
+      : voucherFilter === 'Pending'
+        ? pending
+        : register.filter((v) => voucherFilter === 'All' || v.status === voucherFilter),
+  );
+  function historySheet(): Sheet {
+    return {
+      name: 'Edit history',
+      headers: [
+        'Time (UTC)',
+        'User',
+        'Action',
+        'Section',
+        'Record',
+        'Previous USD',
+        'New USD',
+        'Reason',
+      ],
+      amounts: [5, 6],
+      rows: (data!.revisions || []).map((a) => [
+        a.created,
+        a.actor,
+        a.operation,
+        a.entity,
+        a.record_id,
+        a.previous_amount == null ? '' : Number(a.previous_amount) / 100,
+        a.new_amount == null ? '' : Number(a.new_amount) / 100,
+        a.reason,
+      ]),
+    };
+  }
+  function sheetsFor(scope: string, records: Row[]): Sheet[] {
+    const sheet = (
+      name: string,
+      headers: string[],
+      rows: (string | number)[][],
+      amounts: number[] = [],
+      total = false,
+    ): Sheet => ({ name, headers, rows, amounts, total });
+    const usd = (n: unknown) => Number(n) / 100;
+    const receipts = () =>
+      sheet(
+        'Payments',
+        ['Date', 'Reference', 'Tenant', 'Invoice', 'Method', 'Receipt', 'Amount'],
+        matching(periodPayments).map((p) => [
+          p.date,
+          p.reference,
+          find('tenants', invoices.find((i) => i.id === p.invoice_id)?.tenant_id),
+          p.invoice_id,
+          p.method,
+          data!.collections.find((c) => c.id === p.id)?.receipt || '',
+          usd(p.amount),
+        ]),
+        [6],
+        true,
+      );
+    const spending = () =>
+      sheet(
+        'Expenses',
+        [
+          'Date',
+          'Category',
+          'Type',
+          'Description',
+          'Voucher',
+          'Payee',
+          'Method',
+          'Reference',
+          'Amount',
+        ],
+        matching(costs).map((e) => [
+          e.date,
+          e.category,
+          e.expense_type || '',
+          e.description,
+          e.voucher,
+          e.payee,
+          e.method,
+          e.reference,
+          usd(e.amount),
+        ]),
+        [8],
+        true,
+      );
+    switch (scope) {
+      case 'overview':
+        return [
+          sheet(
+            'Overview',
+            ['Month', 'Receipts', 'Expenses', 'Fee', 'Owner income'],
+            months,
+            [1, 2, 3, 4],
+            true,
+          ),
+        ];
+      case 'reports':
+        return [
+          sheet(
+            'Owner statement',
+            ['Description', 'Amount', 'Period'],
+            [
+              ['Rent received', usd(income), period],
+              ['Operating expenses', -usd(expenses), period],
+              ['Management fee', -usd(fee), period],
+              ['Net owner income', usd(net), period],
+            ],
+            [1],
+          ),
+          spending(),
+          receipts(),
+        ];
+      case 'collections':
+        return [
+          sheet(
+            'Receipt book and cheques',
+            [
+              'Receipt',
+              'Invoice',
+              'Method',
+              'Reference',
+              'Received',
+              'Amount',
+              'Status',
+              'Deposited',
+              'Resolved',
+            ],
+            records.map((r) => [
+              r.receipt || '',
+              r.invoice_id,
+              r.method,
+              r.reference,
+              r.received,
+              usd(r.amount),
+              r.status,
+              r.deposited || '',
+              r.resolved || '',
+            ]),
+            [5],
+          ),
+        ];
+      case 'payments':
+        return [receipts()];
+      case 'expenses':
+        return [spending()];
+      case 'voucher':
+      case 'supplierHistory':
+      case 'vouchers': {
+        const rows =
+          scope === 'voucher'
+            ? records
+            : scope === 'supplierHistory'
+              ? vouchers.filter((v) => v.supplier_id === historyId)
+              : shownVouchers;
+        return [
+          sheet(
+            scope === 'voucher' ? 'Payment voucher' : 'Payment vouchers',
+            [
+              'Voucher',
+              'Issued',
+              'Payee',
+              'Category',
+              'Type',
+              'Purpose',
+              'Amount',
+              'Status',
+              'Paid on',
+              'Method',
+              'Reference',
+              'Signed by',
+            ],
+            rows.map((v) => [
+              v.id,
+              v.date,
+              v.payee,
+              v.category,
+              v.expense_type || '',
+              v.description,
+              usd(v.amount),
+              v.status,
+              v.paid_on || '',
+              v.method || '',
+              v.reference || '',
+              v.signer || '',
+            ]),
+            [6],
+          ),
+        ];
+      }
+      case 'properties':
+        return [
+          sheet(
+            'Properties',
+            ['Property', 'Address', 'Units', 'Management fee (%)'],
+            data!.properties.map((p) => [
+              p.name,
+              p.address,
+              data!.units.filter((u) => u.property_id === p.id).length,
+              usd(p.fee),
+            ]),
+          ),
+        ];
+      case 'units':
+        return [
+          sheet(
+            'Units',
+            ['Unit', 'Tenant', 'Type', 'Monthly rent', 'Status'],
+            shownUnits.map((u) => [u.name, u.tenant, u.type, usd(u.rent), u.status]),
+            [3],
+          ),
+        ];
+      case 'tenants':
+        return [
+          sheet(
+            'Tenants',
+            ['Tenant', 'Email', 'Phone', 'Unit', 'Lease start', 'Lease end'],
+            matching(tenants).map((t) => [
+              t.name,
+              t.email,
+              t.phone,
+              find('units', t.unit_id),
+              t.start,
+              t.end,
+            ]),
+          ),
+        ];
+      case 'invoice':
+      case 'invoices':
+        return [
+          sheet(
+            'Invoices',
+            ['Invoice', 'Tenant', 'Description', 'Due', 'Amount', 'Balance', 'Status'],
+            (scope === 'invoice' ? records : shownInvoices).map((i) => [
+              i.id,
+              i.tenant,
+              i.description,
+              i.due,
+              usd(i.amount),
+              i.draft ? '' : usd(balance(i)),
+              i.draft ? 'Draft' : !balance(i) ? 'Paid' : paid(i) ? 'Part paid' : 'Outstanding',
+            ]),
+            [4, 5],
+          ),
+        ];
+      case 'maintenance':
+        return [
+          sheet(
+            'Maintenance',
+            ['Request', 'Unit', 'Priority', 'Status', 'Date'],
+            matching(jobs).map((m) => [
+              m.title,
+              find('units', m.unit_id),
+              m.priority,
+              m.status,
+              m.date,
+            ]),
+          ),
+        ];
+      case 'crm':
+        return [
+          sheet(
+            'Leads',
+            ['Name', 'Email', 'Interest', 'Stage'],
+            matching(data!.leads).map((l) => [l.name, l.email, l.interest, l.status]),
+          ),
+        ];
+      case 'suppliers':
+        return [
+          sheet(
+            'Suppliers',
+            ['Supplier', 'Category', 'Phone', 'Email', 'Status', 'Outstanding', 'Paid in period'],
+            matching(suppliers).map((s) => {
+              const linked = vouchers.filter((v) => v.supplier_id === s.id);
+              return [
+                s.name,
+                s.category,
+                s.phone,
+                s.email,
+                s.active ? 'Active' : 'Archived',
+                usd(
+                  total(linked.filter((v) => ['Pending', 'Approved'].includes(String(v.status)))),
+                ),
+                usd(total(linked.filter((v) => v.status === 'Paid' && includes(v.paid_on)))),
+              ];
+            }),
+            [5, 6],
+          ),
+        ];
+      case 'register':
+        return [
+          sheet(
+            'Lease register',
+            [
+              'Tenant',
+              'Unit',
+              'Start',
+              'End',
+              'Monthly rent',
+              'Document status',
+              'Latest agreement',
+            ],
+            records.map((t) => [t.name, t.unit, t.start, t.end, usd(t.rent), t.stage, t.agreement]),
+            [4],
+          ),
+        ];
+      case 'leases':
+        return [
+          sheet(
+            'Lease agreements',
+            ['Agreement', 'Tenant', 'Prepared by', 'Created', 'Signature status'],
+            records.map((l) => [
+              l.id,
+              find('tenants', l.tenant_id),
+              l.prepared_by,
+              l.created,
+              data!.signed_leases.some((c) => c.lease_id === l.id)
+                ? 'Signed copy on file'
+                : 'Awaiting signature',
+            ]),
+          ),
+        ];
+      case 'billing':
+        return [
+          sheet(
+            'Payment reminders',
+            ['Invoice', 'Tenant', 'Due', 'Balance'],
+            reminders.map((i) => [i.id, find('tenants', i.tenant_id), i.due, usd(balance(i))]),
+            [3],
+            true,
+          ),
+        ];
+      case 'history':
+        return [historySheet()];
+      case 'settings':
+        return [
+          sheet(
+            'Recent workspace activity',
+            ['Action', 'Time'],
+            [...data!.activity]
+              .reverse()
+              .slice(0, 15)
+              .map((a) => [a.message, a.date]),
+          ),
+        ];
+      default:
+        throw Error('Unknown section');
+    }
+  }
+  const reminders = open
+    .filter((i) => String(i.due) <= new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10))
+    .sort((a, b) => String(a.due).localeCompare(String(b.due)));
+  async function download(kind: Format, scope = section, records: Row[] = []) {
     setExporting(true);
     try {
       const { download } = await import('./report-download');
+      const dated = [
+        'payments',
+        'overview',
+        'reports',
+        'expenses',
+        'suppliers',
+        'vouchers',
+      ].includes(scope);
+      const allDates = scope === 'vouchers' && ['Pending', 'Approved'].includes(voucherFilter);
       await download(
         {
           organization: account.organization.name,
-          property: String(current.name),
-          start,
-          end: month,
-          period,
-          rate: Number(current.fee),
-          income,
-          expenses,
-          fee,
-          net,
-          months,
-          payments: periodPayments,
-          costs,
-          vouchers: register,
-          invoices,
-          history: payments,
-          units,
-          tenants,
-          jobs: jobs.filter((j) => includes(j.date)),
+          property: ['properties', 'crm', 'settings', 'history'].includes(scope)
+            ? 'Organization'
+            : String(current.name),
+          period:
+            scope === 'history'
+              ? 'Latest 100 changes'
+              : allDates
+                ? voucherFilter + ' - all dates'
+                : dated
+                  ? period
+                  : ['invoice', 'voucher'].includes(scope)
+                    ? records[0].id
+                    : 'All dates',
+          sheets: sheetsFor(scope, records),
         },
         kind,
       );
@@ -519,68 +925,28 @@ export default function Workspace() {
       setExporting(false);
     }
   }
-  function exportReport() {
-    const rows = [
-      ['Lanai property statement', current.name],
-      ['Period', period],
-      ['Currency', 'USD'],
-      ['Basis', 'Cash receipts; current management fee'],
-      ['Rental income', income / 100],
-      ['Management fee', fee / 100],
-      ['Operating expenses', expenses / 100],
-      ['Net owner income', net / 100],
-      [],
-      [
-        'Expense',
-        'Description',
-        'Amount',
-        'Date',
-        'Voucher',
-        'Payee',
-        'Method',
-        'Reference',
-        'Expense type',
-      ],
-      ...costs.map((e) => [
-        e.category,
-        e.description,
-        Number(e.amount) / 100,
-        e.date,
-        e.voucher,
-        e.payee,
-        e.method,
-        e.reference,
-        e.expense_type || '',
-      ]),
-      [],
-      ['Payment reference', 'Invoice', 'Method', 'Amount'],
-      ...periodPayments.map((p) => [p.reference, p.invoice_id, p.method, Number(p.amount) / 100]),
-    ];
-    const csv = rows
-      .map((r) =>
-        r
-          .map(
-            (v) =>
-              '"' +
-              (typeof v === 'string' && /^[=+@-]/.test(v.trim()) ? "'" + v : String(v)).replaceAll(
-                '"',
-                '""',
-              ) +
-              '"',
-          )
-          .join(','),
-      )
-      .join('\r\n');
-    const url = URL.createObjectURL(
-      new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' }),
+  function exportsFor(scope: string, records: Row[] = []) {
+    const single = ['voucher', 'invoice'].includes(scope);
+    return (
+      <span className="section-downloads" role="group" aria-label={'Download ' + scope}>
+        {!single && <Download size={14} />}
+        {(['csv', 'xlsx', 'pdf'] as const).map((kind) =>
+          single && kind === 'pdf' ? null : (
+            <button
+              key={kind}
+              type="button"
+              className="text-button"
+              disabled={exporting}
+              aria-label={'Download ' + scope + ' ' + kind.toUpperCase()}
+              onClick={() => download(kind, scope, records)}
+            >
+              {kind.toUpperCase()}
+            </button>
+          ),
+        )}
+      </span>
     );
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `Lanai-${start}-${month}-statement.csv`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-
   function table(headers: string[], rows: ReactNode[][]) {
     return (
       <div className="table-wrap">
@@ -632,16 +998,11 @@ export default function Workspace() {
   function unitTable() {
     return table(
       ['UNIT', 'TENANT', 'TYPE', 'MONTHLY RENT', 'STATUS', ''],
-      matching(
-        units.map((u) => ({
-          ...u,
-          tenant:
-            u.status === 'Non-lettable'
-              ? '—'
-              : tenants.find((t) => t.unit_id === u.id)?.name || 'Vacant',
-        })),
-      ).map((u) => [
-        u.name,
+      shownUnits.map((u) => [
+        <>
+          {u.name}
+          {edit('units', u)}
+        </>,
         u.tenant,
         u.type,
         u.status === 'Non-lettable' ? '—' : money(Number(u.rent)),
@@ -751,7 +1112,7 @@ export default function Workspace() {
       invoices={invoices}
       tenants={tenants}
       units={units}
-      onExport={exportReport}
+      downloads={exportsFor('reports')}
     />
   );
 
@@ -874,7 +1235,7 @@ export default function Workspace() {
             key={section}
             data={data}
             property={current.id}
-            open={!!modal || !!detail}
+            open={!!modal || !!detail || !!revision}
             alerts={alerts}
             writable={writable && (!!current.id || canWrite('property'))}
             canWrite={canWrite}
@@ -938,15 +1299,6 @@ export default function Workspace() {
                   >
                     <Plus size={15} />
                     {labels[action[section]]}
-                  </button>
-                ) : current.id && section !== 'leases' ? (
-                  <button
-                    className="button dark"
-                    disabled={exporting}
-                    onClick={() => download('xlsx')}
-                  >
-                    <Download size={15} />
-                    {exporting ? 'Preparing download...' : 'Download Excel'}
                   </button>
                 ) : null}
               </div>
@@ -1048,28 +1400,11 @@ export default function Workspace() {
                       />
                     </label>
                     <strong className="period-label">{period}</strong>
-                    {section === 'overview' && current.id && (
-                      <button
-                        className="button dark"
-                        disabled={exporting}
-                        onClick={() => download('xlsx')}
-                      >
-                        <Download size={15} />
-                        Download Excel
-                      </button>
-                    )}
-                    {!!current.id && (
-                      <button
-                        className="button"
-                        disabled={exporting}
-                        onClick={() => download('pdf')}
-                      >
-                        <FileText size={15} />
-                        Download PDF
-                      </button>
-                    )}
                   </>
                 )}
+                {(current.id || section === 'crm') &&
+                  !['leases', 'settings', 'reports'].includes(section) &&
+                  exportsFor(section)}
               </div>
               {((section === 'settings' && admin) ||
                 (['invoices', 'payments', 'billing'].includes(section) && canWrite('invoice'))) && (
@@ -1229,6 +1564,8 @@ export default function Workspace() {
                   <section className="panel table-panel">
                     <div className="panel-head">
                       <h2>Units at {String(current.name)}</h2>
+                      {exportsFor('units')}
+                      {current.id && edit('properties', current)}
                       <button
                         disabled={!canWrite('unit') || !current.id}
                         className="button"
@@ -1249,7 +1586,7 @@ export default function Workspace() {
                   property={current}
                   admin={admin}
                   tenants={tenants}
-                  open={open}
+                  reminders={reminders}
                   balance={balance}
                   busy={busy}
                   command={command}
@@ -1348,6 +1685,7 @@ export default function Workspace() {
                     <section className="panel table-panel">
                       <div className="panel-head">
                         <h2>{suppliers.find((r) => r.id === historyId)?.name} / All vouchers</h2>
+                        {exportsFor('supplierHistory')}
                       </div>
                       {table(
                         ['VOUCHER', 'ISSUED', 'PURPOSE', 'STATUS', 'AMOUNT'],
@@ -1407,6 +1745,12 @@ export default function Workspace() {
                     org={account.organization.id}
                     tenants={tenants}
                     leases={data.leases}
+                    units={units}
+                    property={current}
+                    organization={account.organization.name}
+                    registerExports={(rows) => exportsFor('register', rows)}
+                    edit={(l) => edit('leases', l)}
+                    exportsFor={(rows) => exportsFor('leases', rows)}
                     copies={data.signed_leases}
                     command={command}
                     busy={busy}
@@ -1416,6 +1760,7 @@ export default function Workspace() {
                 ))}
               {section === 'payments' && (
                 <CollectionHistory
+                  exportsFor={(rows) => exportsFor('collections', rows)}
                   key={current.id}
                   rows={data.collections
                     .filter((c) => invoices.some((i) => i.id === c.invoice_id))
@@ -1464,7 +1809,10 @@ export default function Workspace() {
                           </span>
                           {String(t.name)}
                         </span>,
-                        t.email,
+                        <>
+                          {t.email}
+                          {edit('tenants', t)}
+                        </>,
                         find('units', t.unit_id),
                         t.start,
                         t.end,
@@ -1480,14 +1828,11 @@ export default function Workspace() {
                   {section === 'invoices' &&
                     table(
                       ['INVOICE', 'TENANT', 'DUE DATE', 'AMOUNT', 'BALANCE', 'STATUS', 'EMAIL', ''],
-                      matching(
-                        [...drafts, ...invoices].map((i) => ({
-                          ...i,
-                          draft: drafts.includes(i) ? 1 : 0,
-                          tenant: find('tenants', i.tenant_id),
-                        })),
-                      ).map((i) => [
-                        i.id,
+                      shownInvoices.map((i) => [
+                        <>
+                          {i.id}
+                          {edit(i.draft ? 'drafts' : 'invoices', i)}
+                        </>,
                         i.tenant,
                         i.due,
                         money(Number(i.amount)),
@@ -1534,6 +1879,7 @@ export default function Workspace() {
                       matching(periodPayments).map((p) => [
                         <span className="pv-stack">
                           {p.reference}
+                          {edit('payments', p)}
                           <small>{data.collections.find((c) => c.id === p.id)?.receipt}</small>
                         </span>,
                         p.invoice_id,
@@ -1557,15 +1903,7 @@ export default function Workspace() {
                   {section === 'vouchers' &&
                     table(
                       ['VOUCHER', 'PAYEE / PURPOSE', 'AMOUNT', 'STATUS', 'ACTIONS'],
-                      matching(
-                        voucherFilter === 'Approved'
-                          ? approved
-                          : voucherFilter === 'Pending'
-                            ? pending
-                            : register.filter(
-                                (v) => voucherFilter === 'All' || v.status === voucherFilter,
-                              ),
-                      ).map((v) => [
+                      shownVouchers.map((v) => [
                         <span className="pv-stack">
                           <button
                             className="text-button"
@@ -1595,6 +1933,8 @@ export default function Workspace() {
                           {v.reference}
                         </span>,
                         <div className="pv-actions">
+                          {exportsFor('voucher', [v])}
+                          {v.status === 'Pending' && !v.decision && edit('vouchers', v)}
                           <button className="text-button" onClick={() => voucherFile(v)}>
                             Voucher PDF
                           </button>
@@ -1625,6 +1965,7 @@ export default function Workspace() {
                                         action: 'review',
                                         id: v.id,
                                         decision: 'Rejected',
+                                        revision_id: v.revision_id || '',
                                         note,
                                       });
                                   }}
@@ -1676,7 +2017,10 @@ export default function Workspace() {
                     table(
                       ['CATEGORY', 'TYPE', 'DESCRIPTION', 'DATE', 'AMOUNT', 'VOUCHER / PAYEE'],
                       matching(costs).map((e) => [
-                        e.category,
+                        <>
+                          {e.category}
+                          {!e.voucher && edit('expenses', e)}
+                        </>,
                         e.expense_type || '-',
                         e.description,
                         e.date,
@@ -1697,10 +2041,11 @@ export default function Workspace() {
                   {section === 'maintenance' &&
                     table(
                       ['REQUEST', 'UNIT', 'PRIORITY', 'STATUS', 'UPDATE'],
-                      matching(
-                        data.maintenance.filter((m) => units.some((u) => u.id === m.unit_id)),
-                      ).map((m) => [
-                        m.title,
+                      matching(jobs).map((m) => [
+                        <>
+                          {m.title}
+                          {edit('maintenance', m)}
+                        </>,
                         find('units', m.unit_id),
                         badge(m.priority),
                         badge(m.status),
@@ -1723,7 +2068,10 @@ export default function Workspace() {
                     table(
                       ['NAME', 'EMAIL', 'INTEREST', 'STAGE'],
                       matching(data.leads).map((l) => [
-                        l.name,
+                        <>
+                          {l.name}
+                          {edit('leads', l)}
+                        </>,
                         l.email,
                         l.interest,
                         <select
@@ -1747,6 +2095,15 @@ export default function Workspace() {
               {section === 'settings' && (
                 <>
                   <OrganizationSettings properties={data.properties} />
+                  {admin && (
+                    <section className="panel table-panel">
+                      <div className="panel-head">
+                        <h2>Edit history ? Latest 100 changes</h2>
+                        {exportsFor('history')}
+                      </div>
+                      {table(historySheet().headers, historySheet().rows)}
+                    </section>
+                  )}
                   {admin && (
                     <EmailSettings
                       settings={data.mail_settings[0]}
@@ -1784,6 +2141,7 @@ export default function Workspace() {
                   <section className="panel table-panel">
                     <div className="panel-head">
                       <h2>Recent workspace activity</h2>
+                      {exportsFor('settings')}
                     </div>
                     {table(
                       ['ACTION', 'TIME'],
@@ -1805,6 +2163,51 @@ export default function Workspace() {
         </main>
       </div>
 
+      {!!current.id && !modal && !revision && !detail && !mobile && (
+        <Shamim
+          key={[account.organization.id, role, current.id, period].join('/')}
+          org={account.organization.id}
+          property={String(current.name)}
+          context={{
+            role,
+            period,
+            register: leaseRegister(
+              tenants,
+              units,
+              data.leases,
+              data.signed_leases,
+              undefined,
+              current,
+            ),
+            units,
+            jobs,
+            vouchers,
+            balances: open.map((i) => ({
+              tenant: find('tenants', i.tenant_id),
+              tenantId: String(i.tenant_id),
+              due: String(i.due),
+              balance: balance(i),
+            })),
+            income,
+            expenses,
+            net,
+            costs,
+            payments: periodPayments,
+          }}
+        />
+      )}
+      {revision && (
+        <RevisionDialog
+          revision={revision}
+          command={command}
+          close={() => {
+            setRevision(null);
+            setError('');
+          }}
+          busy={busy}
+          error={error}
+        />
+      )}
       {modal && (
         <div className="modal-backdrop">
           <section
@@ -1818,6 +2221,7 @@ export default function Workspace() {
               aria-label="Close dialog"
               onClick={() => {
                 setModal('');
+                setRevision(null);
                 setError('');
               }}
             >
@@ -2102,6 +2506,7 @@ export default function Workspace() {
                     'id',
                     'name',
                     'property_id',
+                    'revision_id',
                     'prepared_id',
                     'closed_id',
                     'expense_id',
@@ -2140,6 +2545,7 @@ export default function Workspace() {
               <>
                 <VoucherSignature voucher={detail} />
                 <div className="pv-print-actions">
+                  {exportsFor('voucher', [detail])}
                   <button className="button dark" onClick={() => window.print()}>
                     Print voucher
                   </button>
@@ -2149,6 +2555,7 @@ export default function Workspace() {
                 </div>
               </>
             )}
+            {detail.kind === 'Invoice' && exportsFor('invoice', [detail])}
             {detail.kind === 'Invoice' && (
               <button
                 className="button dark"

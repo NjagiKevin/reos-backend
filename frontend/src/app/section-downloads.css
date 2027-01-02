@@ -1,0 +1,27 @@
+.section-downloads {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  color: #365744;
+}
+.section-downloads .text-button {
+  font-size: 12px;
+  padding: 5px 2px;
+}
+.panel-head:has(.section-downloads) {
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.modal .field textarea {
+  width: 100%;
+  font: inherit;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+@media print {
+  .section-downloads {
+    display: none !important;
+  }
+}

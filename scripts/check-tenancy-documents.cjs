@@ -1,4 +1,4 @@
-﻿const assert = require('node:assert/strict');
+const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const { request, expect } = require('../frontend/node_modules/@playwright/test');
@@ -103,7 +103,7 @@ module.exports = async function verify({
     .getByLabel('Agreement terms')
     .fill('Sample test lease terms for checking the print layout.');
   await page.getByRole('button', { name: 'Save agreement' }).click();
-  await expect(page.getByText(/Awaiting signature/)).toBeVisible();
+  await expect(page.getByLabel('Saved version').locator('option:checked')).toContainText('Awaiting signature');
   await page.evaluate(() => {
     window.print = () => {
       window.printedLease = document.querySelector('.lease-print')?.textContent;
@@ -113,7 +113,7 @@ module.exports = async function verify({
   assert.match(await page.evaluate(() => window.printedLease), /Sample test lease terms/);
   const file = path.join(dir, 'printed.pdf');
   await page.locator('input[type=file]').setInputFiles(file);
-  await expect(page.getByText(/Signed copy on file/)).toBeVisible();
+  await expect(page.getByLabel('Saved version').locator('option:checked')).toContainText('Signed copy on file');
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: /Download signed copy/ }).click();
   assert.deepEqual(fs.readFileSync(await (await download).path()), fs.readFileSync(file));

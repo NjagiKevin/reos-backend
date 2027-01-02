@@ -15,7 +15,7 @@ export async function enqueue(tx: Transaction, ns: string, invoice: string, paym
   const id = randomUUID();
   const row = (
     await tx.execute({
-      sql: `SELECT t.email FROM ${ns}invoices i JOIN ${ns}tenants t ON i.tenant_id=t.id WHERE i.id=?`,
+      sql: `SELECT t.email FROM ${ns}invoices i JOIN ${ns}tenants t ON i.tenant_id=t.id WHERE i.id=? AND i.amount>0`,
       args: [invoice],
     })
   ).rows[0];

@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 import { useState } from 'react';
 import { readFields, readPhoto, wordsAmount, type Fields, type Scan } from '../lib/receipt-ocr';
 import './collections.css';
@@ -283,12 +283,14 @@ export function CollectionForm({ invoices }: { invoices: Invoice[] }) {
 
 export function CollectionHistory({
   rows,
+  exportsFor,
   org,
   canReview,
   command,
   busy,
 }: {
   rows: Row[];
+  exportsFor: (rows: Row[]) => React.ReactNode;
   org: string;
   canReview: boolean;
   command: (p: Record<string, unknown>) => Promise<boolean>;
@@ -321,10 +323,23 @@ export function CollectionHistory({
   }
   if (!rows.length) return null;
   const details = row?.cheque ? JSON.parse(String(row.cheque)) : null;
+  const filtered = rows.filter((r) =>
+    [
+      r.receipt,
+      r.invoice_id,
+      r.reference,
+      r.cheque ? JSON.parse(String(r.cheque)).number : '',
+      r.status,
+    ]
+      .join(' ')
+      .toLowerCase()
+      .includes(filter.trim().toLowerCase()),
+  );
   const pending = rows.filter((r) => ['Received', 'Deposited'].includes(String(r.status)));
   return (
     <section className="panel collection-history">
       <h2>Receipt book & cheques</h2>
+      {exportsFor(filtered)}
       <p>
         All dates · {pending.length} awaiting clearance · USD{' '}
         {(pending.reduce((n, r) => n + Number(r.amount), 0) / 100).toFixed(2)} pending
@@ -339,43 +354,30 @@ export function CollectionHistory({
         />
       </label>
       <div className="collection-list">
-        {rows
-          .filter((r) =>
-            [
-              r.receipt,
-              r.invoice_id,
-              r.reference,
-              r.cheque ? JSON.parse(String(r.cheque)).number : '',
-              r.status,
-            ]
-              .join(' ')
-              .toLowerCase()
-              .includes(filter.trim().toLowerCase()),
-          )
-          .map((r) => (
-            <button
-              type="button"
-              className="capture-record"
-              key={r.id}
-              disabled={processing}
-              onClick={() => {
-                setSelected(r.id === selected ? '' : r.id);
-                setScan(null);
-                setSlip(null);
-                setError('');
-                setDate(today());
-              }}
-            >
-              <strong>
-                {r.receipt || 'Photo'} · {r.method}
-              </strong>
-              <span>
-                {r.received} · {r.invoice_id}
-              </span>
-              <b>USD {(Number(r.amount) / 100).toFixed(2)}</b>
-              <span>{r.status}</span>
-            </button>
-          ))}
+        {filtered.map((r) => (
+          <button
+            type="button"
+            className="capture-record"
+            key={r.id}
+            disabled={processing}
+            onClick={() => {
+              setSelected(r.id === selected ? '' : r.id);
+              setScan(null);
+              setSlip(null);
+              setError('');
+              setDate(today());
+            }}
+          >
+            <strong>
+              {r.receipt || 'Photo'} · {r.method}
+            </strong>
+            <span>
+              {r.received} · {r.invoice_id}
+            </span>
+            <b>USD {(Number(r.amount) / 100).toFixed(2)}</b>
+            <span>{r.status}</span>
+          </button>
+        ))}
       </div>
       {row && (
         <div className="capture-grid">

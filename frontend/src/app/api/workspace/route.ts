@@ -35,7 +35,10 @@ export async function POST(req: NextRequest) {
     checkOrigin(req);
     const org = await organization(req);
     const body = await req.json();
-    if (org.role === 'caretaker' && !['payment', 'maintenance', 'resolve'].includes(body.action))
+    if (
+      org.role === 'caretaker' &&
+      !['payment', 'maintenance', 'resolve', 'revise'].includes(body.action)
+    )
       throw new HttpError(403, 'Caretaker access only');
     if (
       org.role === 'accountant' &&
@@ -49,6 +52,7 @@ export async function POST(req: NextRequest) {
         'send-invoice',
         'send-receipt',
         'discard-draft',
+        'revise',
       ].includes(body.action)
     )
       throw new HttpError(403, 'Accounting access only');

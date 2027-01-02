@@ -6,7 +6,7 @@ export default function BillingPanel({
   admin,
   property,
   tenants,
-  open,
+  reminders,
   balance,
   busy,
   command,
@@ -16,7 +16,7 @@ export default function BillingPanel({
   admin: boolean;
   property: Row;
   tenants: Row[];
-  open: Row[];
+  reminders: Row[];
   balance: (row: Row) => number;
   busy: boolean;
   command: (request: Record<string, unknown>) => Promise<boolean>;
@@ -24,9 +24,6 @@ export default function BillingPanel({
 }) {
   const enabled = !!rule?.enabled;
   const today = new Date().toISOString().slice(0, 10);
-  const reminders = open
-    .filter((i) => String(i.due) <= new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10))
-    .sort((a, b) => String(a.due).localeCompare(String(b.due)));
   const settings = { action: 'billing', property_id: property.id };
   return (
     <>

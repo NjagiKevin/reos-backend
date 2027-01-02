@@ -50,3 +50,13 @@ Only the company owner signs voucher approvals. A typed name is required and a p
 In Payments, select an outstanding invoice and supply the book receipt number or the original photo. OCR runs locally in the browser using the English assets built by ocr-assets.cjs. Review handwritten or faint text carefully. Finance users can compare the original with saved fields in the receipt book. Only clearance posts a cheque to income and the tenant's balance. The app will refuse clearance if the payment would exceed the remaining balance.
 
 In Lease agreements, choose a tenant, enter the landlord and approved terms, and save a version before printing. Upload the signed copy as a PDF or one image per page. Each upload is retained. Owners, admins and editors can manage those agreements. Receipt and cheque images are accessible only to the owner, admins and accountants. Keep original files within the limits shown on the upload forms.
+
+## Shamim and lease agreements
+
+Shamim answers read-only questions for the selected property. Financial totals use the reporting period shown in chat. Outstanding balances cover all dates. Lease expiry uses the current UTC date and a default 90-day window. Ask about a full tenant name or a unit to see the current term, rent and balance. Document status is available to owners, admins and editors. The chat resets when you change organization, property or period.
+
+Common questions run in the browser. For unrecognized questions the authenticated Next.js route can classify the question with Ollama on the app server's loopback interface. Only the question and fixed topic instructions go to Ollama. Calculations and record lookups stay in the workspace. No cloud key is required. If the model is unavailable, busy or times out, built-in answers still work.
+
+For local Next.js development, start Ollama and install the chosen model with `ollama pull qwen2.5-coder:7b` or `ollama pull qwen3:4b`. Set SHAMIM_MODEL to the matching model name, or off to disable model classification. The default is qwen2.5-coder:7b. Vercel uses built-in answers only. In Docker, loopback means the app container, so a model on the host is not available by default.
+
+The lease register uses each tenant's current dates and the most recent saved agreement. A signed status indicates an uploaded copy, without verification of the signatures. Drafts remain in memory while switching tenants within the same property. Save before leaving the lease screen. Saved versions preserve the parties, dates and rent as recorded. Agreement PDF exports that version. Signed files are downloaded separately.
