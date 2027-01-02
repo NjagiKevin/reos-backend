@@ -124,15 +124,21 @@ export default function Workspace() {
   const [revision, setRevision] = useState<Revision | null>(null);
   function edit(entity: Entity, row: Row) {
     if (!allowed(role, entity)) return null;
-    const launch = (reverse: boolean) => {
+    const launch = (reverse: boolean, switchLetting = false) => {
       setError('');
-      setRevision({ entity, row, reverse });
+      setDetail(null);
+      setRevision({ entity, row, reverse, switchLetting });
     };
     return (
       <span className="pv-actions">
         {!(entity === 'payments' && row.method === 'Cheque') && (
           <button className="text-button" onClick={() => launch(false)}>
             {financial(entity) ? 'Correct' : entity === 'properties' ? 'Edit property' : 'Edit'}
+          </button>
+        )}
+        {entity === 'units' && ['Available', 'Non-lettable'].includes(String(row.status)) && (
+          <button className="text-button" onClick={() => launch(false, true)}>
+            {row.status === 'Available' ? 'Make non-lettable' : 'Make lettable'}
           </button>
         )}
         {financial(entity) && (
@@ -2532,6 +2538,7 @@ export default function Workspace() {
                   </strong>
                 </div>
               ))}
+            {detail.kind === 'Unit' && edit('units', detail)}
             {detail.kind === 'Tenant' && leaseAccess && (
               <Link
                 className="button dark"

@@ -509,6 +509,27 @@ const assert = require('assert/strict');
   await page.getByRole('button',{name:'Save unit'}).click();
   await expect(page.getByRole('row').filter({hasText:'Pump room'})).toContainText('Non-lettable');
   console.log('PASS expense dropdowns and non-lettable unit creation without rent');
+  const pump = page.getByRole('row').filter({ hasText: 'Pump room' });
+  const unitEditor = page.getByRole('dialog', { name: 'Edit unit' });
+  await pump.getByRole('button', { name: 'Make lettable' }).click();
+  await expect(unitEditor.getByLabel('Letting status')).toHaveValue('Available');
+  await unitEditor.getByLabel('Monthly rent (USD)').fill('125.50');
+  await unitEditor.getByRole('button', { name: 'Save changes' }).click();
+  await expect(pump).toContainText('Available');
+  await expect(pump).toContainText('$125.50');
+  await pump.getByRole('button', { name: 'Make non-lettable' }).click();
+  await expect(unitEditor.getByLabel('Letting status')).toHaveValue('Non-lettable');
+  await expect(unitEditor.locator('[name=rent]')).toHaveCount(0);
+  await unitEditor.getByRole('button', { name: 'Save changes' }).click();
+  await expect(pump.getByRole('button', { name: 'Make lettable' })).toBeVisible();
+  const updatedUnits = (await (await read(b, orgB)).json()).units;
+  assert.equal(updatedUnits.find(u => u.name === 'Pump room').rent, 0);
+  const occupied = updatedUnits.find(u => u.status === 'Occupied');
+  assert.equal((await write(b, orgB, {
+    action: 'revise', entity: 'units', id: occupied.id, original: occupied,
+    values: { name: occupied.name, type: occupied.type, status: 'Non-lettable' },
+  })).status(), 409);
+  console.log('PASS letting status changes, rent reset and occupied unit protection');
   await require('./check-tenancy-documents.cjs')({page,baseURL,orgB,headers,write,b,read,send,password,otp});
   await page.goto(baseURL + '/');
   await page.getByLabel('Organization', { exact: true }).selectOption(orgA);

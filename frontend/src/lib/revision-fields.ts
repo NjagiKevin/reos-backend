@@ -1,7 +1,7 @@
-﻿import { expenseTypes } from './expense-options';
+import { expenseTypes } from './expense-options';
 export const fields = {
   properties: ['name', 'address'],
-  units: ['name', 'type', 'rent'],
+  units: ['name', 'type', 'status', 'rent'],
   tenants: ['name', 'email', 'phone', 'start', 'end'],
   leads: ['name', 'email', 'interest'],
   maintenance: ['title', 'priority'],
@@ -28,9 +28,5 @@ export function allowed(role: string, entity: Entity) {
   );
 }
 export function editable(entity: Entity, row: Record<string, unknown>) {
-  return fields[entity].filter(
-    (k) =>
-      !(entity === 'units' && k === 'rent' && row.status === 'Non-lettable') &&
-      !(entity === 'vouchers' && k === 'payee' && row.supplier_id),
-  );
+  return fields[entity].filter((k) => !(entity === 'vouchers' && k === 'payee' && row.supplier_id));
 }

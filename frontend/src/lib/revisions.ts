@@ -94,6 +94,23 @@ export async function revise(
   for (const k of keys) {
     if ((before[k] ?? '') !== (c.original[k] ?? ''))
       fail('Record changed. Reopen it and try again.');
+    if (entity === 'units' && k === 'status') {
+      const status = c.values.status;
+      if (status !== before.status) {
+        const switching =
+          (before.status === 'Available' && status === 'Non-lettable') ||
+          (before.status === 'Non-lettable' && status === 'Available');
+        if (!switching || (await one(`SELECT id FROM ${ns}tenants WHERE unit_id=?`, id)))
+          fail('Only unoccupied units can change letting status.');
+      }
+      changes.status = status;
+      continue;
+    }
+    if (entity === 'units' && k === 'rent' && c.values.status === 'Non-lettable') {
+      if (c.values.rent) fail('Non-lettable units cannot have rent.');
+      changes.rent = 0;
+      continue;
+    }
     if (!reverse)
       changes[k] = (validators[k] ?? z.string().trim().min(1).max(250)).parse(c.values[k]);
   }

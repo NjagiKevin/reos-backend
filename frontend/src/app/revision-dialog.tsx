@@ -1,6 +1,7 @@
-﻿import { choices, editable, financial, type Entity } from '../lib/revision-fields';
+import { useState } from 'react';
+import { choices, editable, financial, type Entity } from '../lib/revision-fields';
 type Row = { id: string; [key: string]: string | number };
-export type Revision = { entity: Entity; row: Row; reverse: boolean };
+export type Revision = { entity: Entity; row: Row; reverse: boolean; switchLetting?: boolean };
 const names: Record<Entity, string> = {
   properties: 'property',
   units: 'unit',
@@ -36,6 +37,13 @@ export default function RevisionDialog({
   busy: boolean;
 }) {
   const { entity, row, reverse } = revision;
+  const [status, setStatus] = useState(
+    revision.switchLetting
+      ? row.status === 'Available'
+        ? 'Non-lettable'
+        : 'Available'
+      : String(row.status),
+  );
   const keys = editable(entity, row);
   const title = (reverse ? 'Reverse ' : financial(entity) ? 'Correct ' : 'Edit ') + names[entity];
   return (
@@ -69,10 +77,46 @@ export default function RevisionDialog({
             </p>
           ) : (
             keys.map((k) => {
+              if (entity === 'units' && k === 'status') {
+                if (row.status === 'Occupied')
+                  return (
+                    <div key={k}>
+                      <input type="hidden" name="status" value="Occupied" />
+                      <p>Occupied units must stay lettable while a tenant is assigned.</p>
+                    </div>
+                  );
+                return (
+                  <div key={k}>
+                    <label className="field">
+                      Letting status
+                      <select
+                        name="status"
+                        value={status}
+                        onChange={(e) => setStatus(e.target.value)}
+                      >
+                        <option value="Available">Lettable</option>
+                        <option value="Non-lettable">Non-lettable</option>
+                      </select>
+                    </label>
+                    {status === 'Non-lettable' ? (
+                      <p>
+                        Saving sets monthly rent to zero and excludes this unit from occupancy
+                        calculations and tenant assignment.
+                      </p>
+                    ) : row.status === 'Non-lettable' ? (
+                      <p>Enter the monthly rent to make this unit available for a tenant.</p>
+                    ) : null}
+                  </div>
+                );
+              }
+              if (k === 'rent' && status === 'Non-lettable') return null;
               const monetary = k === 'amount' || k === 'rent';
-              const value = monetary
-                ? Number(row[k]) / 100
-                : row[k] || (k === 'expense_type' ? 'Operating' : '');
+              const value =
+                k === 'rent' && !row.rent
+                  ? ''
+                  : monetary
+                    ? Number(row[k]) / 100
+                    : row[k] || (k === 'expense_type' ? 'Operating' : '');
               return (
                 <label key={k} className="field">
                   {labels[k] || k[0].toUpperCase() + k.slice(1)}
